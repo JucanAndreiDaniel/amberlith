@@ -133,6 +133,8 @@ static const struct {
     { "pace-timer", REPORT_FROM_SPEC },
     { "pace-fs", REPORT_FROM_SPEC },
     { "pace-gpu", REPORT_FROM_SPEC },
+    // PS3 Cell/SPU/RSX hardware cost-calibration probes (docs/PS3.md).
+    { "cellcost", REPORT_FROM_SPEC },
     // Both reply layouts the judge takes are reden's.
     { "binder", REPORT_FROM_EMULATOR },
     // vicref.c's model under each answer only a console settles, on libdrm's structure.

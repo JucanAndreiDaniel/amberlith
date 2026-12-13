@@ -103,7 +103,9 @@ static bool Open(void) {
     }
     g_ps3_screen.width = resolution.width;
     g_ps3_screen.height = resolution.height;
-    g_ps3_screen.io = memalign(1024u * 1024u, IO_BYTES);
+    if (g_ps3_screen.io == nullptr) {
+        g_ps3_screen.io = memalign(1024u * 1024u, IO_BYTES);
+    }
     g_ps3_screen.composed = calloc(1, (size_t)FRAME_WIDTH * FRAME_HEIGHT * 4u);
     if (g_ps3_screen.io == nullptr || g_ps3_screen.composed == nullptr) {
         snprintf(g_ps3_screen.why, sizeof(g_ps3_screen.why),
@@ -111,9 +113,11 @@ static bool Open(void) {
                  FRAME_WIDTH * FRAME_HEIGHT * 4u);
         return false;
     }
-    answer = rsxInit(&g_ps3_screen.context, COMMAND_BYTES, IO_BYTES, g_ps3_screen.io);
-    if (answer != 0 || g_ps3_screen.context == nullptr) {
-        return Fail("rsxInit", answer);
+    if (g_ps3_screen.context == nullptr) {
+        answer = rsxInit(&g_ps3_screen.context, COMMAND_BYTES, IO_BYTES, g_ps3_screen.io);
+        if (answer != 0 || g_ps3_screen.context == nullptr) {
+            return Fail("rsxInit", answer);
+        }
     }
     videoConfiguration configuration = {};
     configuration.resolution = state.displayMode.resolution;
@@ -158,6 +162,27 @@ static bool IsOpen(void) {
 
 bool Ps3ScreenUp(void) {
     return Open();
+}
+
+struct _gcmCtxData *Ps3ScreenRsxContext(void) {
+    if (g_ps3_screen.context != nullptr) {
+        return g_ps3_screen.context;
+    }
+    if (g_ps3_screen.io == nullptr) {
+        g_ps3_screen.io = memalign(1024u * 1024u, IO_BYTES);
+    }
+    if (g_ps3_screen.io == nullptr) {
+        snprintf(g_ps3_screen.why, sizeof(g_ps3_screen.why),
+                 "no memory for the RSX's %u bytes", IO_BYTES);
+        return nullptr;
+    }
+    const int answer = rsxInit(&g_ps3_screen.context, COMMAND_BYTES, IO_BYTES, g_ps3_screen.io);
+    if (answer != 0 || g_ps3_screen.context == nullptr) {
+        (void)Fail("rsxInit", answer);
+        g_ps3_screen.context = nullptr;
+        return nullptr;
+    }
+    return g_ps3_screen.context;
 }
 
 uint16_t Ps3ScreenRefresh(void) {
@@ -350,6 +375,10 @@ const char *Ps3ScreenWhy(void) {
 
 void Ps3ScreenDown(void) {
     if (!g_ps3_screen.up) {
+        if (g_ps3_screen.context != nullptr) {
+            rsxFinish(g_ps3_screen.context, 1);
+            g_ps3_screen.context = nullptr;
+        }
         return;
     }
     if (g_ps3_screen.flipped) {

@@ -29,13 +29,15 @@ HOSTWORDS := build-host/amberlith-host-words
 # What the mod reads of the SDK module of the game it is loaded in (mod/host.c), on bytes the
 # test makes.
 MODTEST := build-host/mod-host-test
+# The portable hardware cost-calibration exporter (source/costexport.c), tested on host.
+COSTTEST := build-host/costexport-test
 
 .PHONY: host host-run host-clean music-wav
 
 # Where the fluid demo's budgets come from, measured on the processor (tools/fluid-envelope.c).
 FLUIDTOOL := build-host/fluid-envelope
 
-host: $(HOSTOUT) $(HOSTWORDS) $(FLUIDTOOL) $(LAYERTEST) $(MODTEST)
+host: $(HOSTOUT) $(HOSTWORDS) $(FLUIDTOOL) $(LAYERTEST) $(MODTEST) $(COSTTEST)
 
 build-host/nvnlayer-test-55: nvnlayer/tests/layer_test.c nvnlayer/source/layer.c \
                              nvnlayer/source/api55_shader.c $(wildcard nvnlayer/source/*.h) \
@@ -61,6 +63,10 @@ build-host/nvnlayer-test-game-%: nvnlayer/tests/game_test.c nvnlayer/source/laye
 build-host/mod-host-test: mod/tests/host_test.c mod/host.c mod/host.h
 	@mkdir -p $(dir $@)
 	$(HOSTCC) $(LAYERFLAGS) $(filter %.c,$^) -o $@
+
+build-host/costexport-test: tools/costexport_test.c build-host/costexport.o
+	@mkdir -p $(dir $@)
+	$(HOSTCC) $(HOSTFLAGS) $^ -o $@
 
 build-host/%.o: source/%.c
 	@mkdir -p $(dir $@)
@@ -93,7 +99,7 @@ LONGTMP := /tmp/amberlith-a-tmpdir-as-long-as-an-app-cache-folder-on-a-desktop-r
 # engine, so a frame or a chain of them past it fails here and not only on that console
 HOSTSTACK := 1024
 
-host-run: $(HOSTOUT) $(HOSTWORDS) $(FLUIDTOOL) $(LAYERTEST) $(MODTEST)
+host-run: $(HOSTOUT) $(HOSTWORDS) $(FLUIDTOOL) $(LAYERTEST) $(MODTEST) $(COSTTEST)
 	./$(HOSTOUT)
 	cd / && ulimit -s $(HOSTSTACK) && exec $(CURDIR)/$(HOSTOUT)
 	mkdir -p $(LONGTMP) && TMPDIR=$(LONGTMP) ./$(HOSTOUT) support
@@ -103,6 +109,7 @@ host-run: $(HOSTOUT) $(HOSTWORDS) $(FLUIDTOOL) $(LAYERTEST) $(MODTEST)
 	./build-host/nvnlayer-test-game-55
 	./build-host/nvnlayer-test-game-231
 	./$(MODTEST)
+	./$(COSTTEST)
 	./$(FLUIDTOOL) 64 600
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts

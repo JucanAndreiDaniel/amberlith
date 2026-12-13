@@ -1,0 +1,204 @@
+// SPDX-FileCopyrightText: Copyright 2026 Amberlith contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "costexport.h"
+
+static char g_last_line[2048];
+
+size_t ReportEscape(char *out, size_t out_size, const char *text) {
+    if (out == NULL || out_size == 0u) {
+        return 0u;
+    }
+    const int n = snprintf(out, out_size, "%s", text != NULL ? text : "");
+    return n > 0 ? ((size_t)n < out_size ? (size_t)n : out_size - 1u) : 0u;
+}
+
+void ReportLine(const char *line) {
+    snprintf(g_last_line, sizeof(g_last_line), "%s", line != NULL ? line : "");
+}
+
+static void Fail(const char *msg) {
+    fprintf(stderr, "costexport_test: %s\n", msg);
+    exit(1);
+}
+
+static char *ReadWhole(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        Fail("could not open written file");
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        Fail("fseek failed");
+    }
+    const long len = ftell(f);
+    if (len < 0) {
+        fclose(f);
+        Fail("ftell failed");
+    }
+    rewind(f);
+    char *buf = (char *)malloc((size_t)len + 1u);
+    if (buf == NULL) {
+        fclose(f);
+        Fail("malloc failed");
+    }
+    if (fread(buf, 1u, (size_t)len, f) != (size_t)len) {
+        free(buf);
+        fclose(f);
+        Fail("fread failed");
+    }
+    buf[len] = '\0';
+    fclose(f);
+    return buf;
+}
+
+static void CheckParensBalanced(const char *lisp) {
+    int depth = 0;
+    bool in_str = false;
+    bool esc = false;
+    for (const char *p = lisp; *p != '\0'; ++p) {
+        if (*p == '\n') {
+            continue;
+        }
+        if (in_str) {
+            if (esc) {
+                esc = false;
+            } else if (*p == '\\') {
+                esc = true;
+            } else if (*p == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (*p == ';') {
+            while (*p != '\0' && *p != '\n') {
+                ++p;
+            }
+            if (*p == '\0') {
+                break;
+            }
+            continue;
+        }
+        if (*p == '"') {
+            in_str = true;
+        } else if (*p == '(') {
+            ++depth;
+        } else if (*p == ')') {
+            --depth;
+            if (depth < 0) {
+                Fail("unbalanced ')' in generated Lisp");
+            }
+        }
+    }
+    if (depth != 0 || in_str) {
+        Fail("unclosed paren or string in generated Lisp");
+    }
+}
+
+int main(void) {
+    char slug[64];
+    if (CostExportSlug(slug, sizeof(slug), "PS3 / Cell BE!!") == 0u ||
+        strcmp(slug, "ps3-cell-be") != 0) {
+        Fail("CostExportSlug failed normal case");
+    }
+    if (CostExportSlug(slug, sizeof(slug), "///") == 0u || strcmp(slug, "device") != 0) {
+        Fail("CostExportSlug failed empty fallback");
+    }
+    if (CostMbpsToFsPerByte(1000.0) != 1000000u || CostMbpsToFsPerByte(0.0) != 0u) {
+        Fail("CostMbpsToFsPerByte failed");
+    }
+
+    CostProfile p;
+    memset(&p, 0, sizeof(p));
+    p.target = COST_TARGET_CELL;
+    p.slug = "ps3-cell";
+    p.hardware_model = "Cell Broadband Engine (PPE + 6x SPE + RSX)";
+    p.driver = "lv2";
+    p.amberlith_version = "1.32.0";
+    p.timebase_hz = 79800000u;
+    p.cpu_cores = 2u;
+    p.spu_cores = 6u;
+    p.gpu_ok = true;
+    p.metric_count = 1u;
+    p.metrics[0] = (CostMetric){
+        .domain = "spu",
+        .name = "spu_6spe_stream_2m_wall",
+        .unit = "ns",
+        .bytes = 2097152u,
+        .median = 360037.59,
+        .samples = { 364548.87, 360037.59, 360914.79, 351942.36, 359423.56 },
+        .sample_count = 5u,
+        .mbps = 11650.0,
+        .fs_per_byte = CostMbpsToFsPerByte(11650.0),
+        .fnv1a = 0x6b729dc5u,
+        .has_fnv1a = true,
+        .ok = true,
+    };
+    p.rate_count = 2u;
+    p.rates[0] = (CostRate){ "(:spu :stream :xdr)", CostMbpsToFsPerByte(11650.0) };
+    p.rates[1] = (CostRate){ "(:ppu :read :gddr3)", CostMbpsToFsPerByte(7.63) };
+    p.prop_count = 2u;
+    p.props[0] = (CostModelProp){ "cell-spu", ":xdr-effective-mbps", 11650u };
+    p.props[1] = (CostModelProp){ "cell-ppu", ":gddr3-read-mbps", 8u };
+
+    CostExportEmitMetricLine("cellcost", &p.metrics[0]);
+    if (strstr(g_last_line, "\"type\":\"metric\"") == NULL ||
+        strstr(g_last_line, "\"suite\":\"cellcost\"") == NULL ||
+        strstr(g_last_line, "\"metric\":\"spu_6spe_stream_2m_wall\"") == NULL ||
+        strstr(g_last_line, "\"fnv1a\":\"0x6b729dc5\"") == NULL) {
+        Fail("CostExportEmitMetricLine output missing expected fields");
+    }
+
+    const char *json_path = "build-host/test-cost-profile.json";
+    const char *lisp_path = "build-host/test-xspe-cost-ps3-cell.lisp";
+    if (!CostExportWriteJson(json_path, &p)) {
+        Fail("CostExportWriteJson failed");
+    }
+    if (!CostExportWriteLisp(lisp_path, &p)) {
+        Fail("CostExportWriteLisp failed");
+    }
+
+    char *json = ReadWhole(json_path);
+    char *lisp = ReadWhole(lisp_path);
+    if (strstr(json, "\"schema\": \"amberlith-cost-profile-v1\"") == NULL ||
+        strstr(json, "\"spu_6spe_stream_2m_wall\"") == NULL ||
+        strstr(json, "\"(:ppu :read :gddr3)\"") == NULL) {
+        Fail("JSON output missing expected fields");
+    }
+    if (strstr(lisp, "SPDX-License-Identifier: GPL-3.0-or-later") == NULL ||
+        strstr(lisp, "(in-package :core)") == NULL ||
+        strstr(lisp, "(patch-prop 'cell-spu :xdr-effective-mbps 11650)") == NULL ||
+        strstr(lisp, "CELL-REGISTER-PASS-HOST") == NULL) {
+        Fail("Lisp output missing expected forms");
+    }
+    CheckParensBalanced(lisp);
+    free(json);
+    free(lisp);
+
+    /* Also verify non-Cell GPU target with no props omits patch-prop cleanly */
+    p.target = COST_TARGET_GPU_VK;
+    p.slug = "vk-desktop";
+    p.hardware_model = "Generic Vulkan GPU";
+    p.prop_count = 0u;
+    const char *gpu_lisp_path = "build-host/test-xspe-cost-vk.lisp";
+    if (!CostExportWriteLisp(gpu_lisp_path, &p)) {
+        Fail("CostExportWriteLisp(GPU) failed");
+    }
+    char *gpu_lisp = ReadWhole(gpu_lisp_path);
+    if (strstr(gpu_lisp, ":target :gpu-vk") == NULL ||
+        strstr(gpu_lisp, "patch-prop") != NULL) {
+        Fail("GPU Lisp output unexpected");
+    }
+    CheckParensBalanced(gpu_lisp);
+    free(gpu_lisp);
+
+    remove(json_path);
+    remove(lisp_path);
+    remove(gpu_lisp_path);
+    printf("costexport host test: ok\n");
+    return 0;
+}

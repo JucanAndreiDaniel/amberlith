@@ -25,6 +25,41 @@
 #define SPU_COMMAND_BRANCHES 8u
 #define SPU_COMMAND_HALTS 9u
 #define SPU_COMMAND_GROUP 10u
+#define SPU_COMMAND_COST 11u
+
+/// Persistent SPU cost-calibration worker sub-commands (high byte of inbound mailbox word,
+/// low 24 bits hold the monotonic sequence number).
+#define SPU_COST_CMD_EXIT 0u
+#define SPU_COST_CMD_TINY_128B 1u
+#define SPU_COST_CMD_DMA_16K 2u
+#define SPU_COST_CMD_SIMD_64K 3u
+#define SPU_COST_CMD_STREAM_2M 4u
+
+#define SPU_COST_W1_WORDS 32u
+#define SPU_COST_DMA_16K_BYTES 16384u
+#define SPU_COST_TILE_BYTES 65536u
+#define SPU_COST_TILE_FLOATS 16384u
+#define SPU_COST_STREAM_TILES 32u
+
+/// Per-SPE job and acknowledgement cache lines in the shared cost-calibration control block.
+#define SPU_COST_JOBS_AT 0u
+#define SPU_COST_ACKS_AT (SPU_THREADS * 128u)
+#define SPU_COST_SHARED_BYTES (SPU_THREADS * 256u)
+
+typedef struct {
+    uint64_t src_ea;
+    uint64_t dst_ea;
+    uint32_t tile_start;
+    uint32_t tile_count;
+    uint32_t pad[26];
+} SpuCostJob;
+
+typedef struct {
+    uint32_t seq;
+    uint32_t dec_ticks;
+    uint32_t status;
+    uint32_t pad[29];
+} SpuCostAck;
 
 /// A thread's exit status: SPU_EXIT_DONE plus its index when it did its command
 #define SPU_EXIT_DONE 0x100

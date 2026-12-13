@@ -82,6 +82,7 @@ source/paceref.c
 source/libcref.c
 source/clocksref.c
 source/clocks.c
+source/costexport.c
 source/gbavideoref.c
 source/autotestsref.c
 source/spuref.c

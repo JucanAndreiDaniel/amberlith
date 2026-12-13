@@ -10,6 +10,7 @@
   * [Its screens](#its-screens)
   * [What it runs](#what-it-runs)
   * [Its cores](#its-cores)
+  * [Hardware cost calibration](#hardware-cost-calibration)
   * [Its disc](#its-disc)
 * [Where it leaves its report](#where-it-leaves-its-report)
 * [Other PS3 test programs](#other-ps3-test-programs)
@@ -194,6 +195,34 @@ was put right; their lines say `console` since.
 
 The mode word `deterministic` asks for one thread of one core, so every case of the three skips itself, reason
 `asked`: their question is the second thread or another processor.
+
+### Hardware cost calibration
+
+The **cellcost** suite (`ps3/cellcost.c`, in the `pace` family) measures real-hardware Cell/SPU/RSX
+latencies and bandwidths using five interleaved runs timed with the 79.8 MHz `mftb` timebase and
+the SPU decrementer, with bit-exact output checks and bounded timeout guards on every SPU and RSX
+wait:
+
+- PPU tiny scalar control (128 B) and `sys_time_get_timebase_frequency` calibration;
+- SPU inbound mailbox round-trip and 128 B MFC DMA offload latency (wall vs SPU decrementer);
+- 1x SPE 16 KiB single-MFC DMA round-trip and 64 KiB SIMD SAXPY vs PPU VMX;
+- 6x SPE 2 MiB double-buffered 64 KiB ping-pong XDR streaming vs PPU VMX (L2-thrashing baseline);
+- RSX NV0039 64 KiB local-to-local copy and 256x256 clear vs direct uncached PPU 64 KiB GDDR3
+  readback and writeback.
+
+A mode file containing `quick pace` runs `cellcost` alone in under a second so users can capture
+calibration data without waiting for the software reference suite; `notime` skips every timed case
+with reason `asked`, and `deterministic` skips the SPU cases. Alongside structured `"type":"metric"`
+and `"type":"case"` lines in `report.jsonl`, the suite writes two sanitised files directly into the
+run folder (hardware metrics only, with no local paths, serials, MACs or IP addresses):
+
+- `cost_profile.json`: structured medians, bandwidths and all five individual samples;
+- `xspe-cost-ps3-cell.lisp`: a directly-deployable calibration overlay for xspe's `CELL-PPU`,
+  `CELL-SPU` and `RSX-NV47` cost models and bufplan `:rates`.
+
+On a host machine, `tools/xspe-cost-export.py` converts any Amberlith `report.jsonl` (PS3
+`cellcost`, Android `adreno`/`mali`, or `pace-*`) into the same drop-in `xspe-cost-<slug>.lisp` and
+`cost_profile.json` pair.
 
 ### Its disc
 

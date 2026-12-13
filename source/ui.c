@@ -586,6 +586,7 @@ static const struct {
     { "pace-mem", UI_FAMILY_PACE },
     { "pace-thread", UI_FAMILY_PACE }, { "pace-timer", UI_FAMILY_PACE },
     { "pace-fs", UI_FAMILY_PACE },    { "pace-gpu", UI_FAMILY_PACE },
+    { "cellcost", UI_FAMILY_PACE },
     { "binder", UI_FAMILY_DISPLAY },
     { "vic", UI_FAMILY_VIDEO },       { "nvdec", UI_FAMILY_VIDEO },
     { "audio", UI_FAMILY_AUDIO },

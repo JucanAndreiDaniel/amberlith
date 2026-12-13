@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/thread.h>
 
+#include "cellcost.h"
 #include "journal.h"
 #include "lv2.h"
 #include "mode.h"
@@ -37,6 +38,10 @@ static void RunSupportSteps(void) {
     RunSupportSettle();
 }
 
+static bool IsCellCostStep(const RunnerStep *step) {
+    return strcmp(step->name, "cellcost") == 0;
+}
+
 // The judge first and always, as on every frontend; then the C library's cases, then the clocks
 // family over the PS3's time sources (platform_ps3.c), which brings the display up for its blanks;
 // then the PPU's two hardware threads on one word and the six SPUs beside them (cpu), the two
@@ -53,6 +58,7 @@ static const RunnerStep STEPS[] = {
     { "spu", RunPs3Spu, MODE_FAMILY_CPU, false, true },
     { "lv2", RunPs3Lv2, MODE_FAMILY_KERNEL, false, true },
     { "prx", RunPs3Prx, MODE_FAMILY_KERNEL, false, true },
+    { "cellcost", RunPs3CellCost, MODE_FAMILY_PACE, false, true },
 };
 
 /// The title's folder on the internal drive, where its package installs it: the root and, under
@@ -73,7 +79,7 @@ static struct {
         .steps = STEPS,
         .step_count = sizeof(STEPS) / sizeof(STEPS[0]),
         .present = (uint32_t)(MODE_FAMILY_LIBC | MODE_FAMILY_CLOCKS | MODE_FAMILY_CPU |
-                              MODE_FAMILY_KERNEL),
+                              MODE_FAMILY_KERNEL | MODE_FAMILY_PACE),
         .asked = 0u,
         // The PPU's two hardware threads, which lv2 runs a program's threads on at once
         .cores = 2u,
@@ -177,18 +183,28 @@ int main(void) {
     PictureRetain(mode.detailed);
     ReportRetain(mode.detailed);
     const bool timing = !mode.no_timing;
+    Ps3CellCostConfigure(runner->run_directory, timing);
+    const bool pace_only = mode.quick && !mode.all && mode.families_named == MODE_FAMILY_PACE;
     // The running screen, counted over every step the run has, done ones included, so a launch
     // that goes on says how far the whole run is. A quick run opens no screen and draws nothing.
     uint32_t steps = 0;
     for (size_t i = 0; i < sizeof(STEPS) / sizeof(STEPS[0]); ++i) {
-        steps += STEPS[i].family == 0u || (families & STEPS[i].family) != 0u ? 1u : 0u;
+        if (pace_only) {
+            steps += IsCellCostStep(&STEPS[i]) ? 1u : 0u;
+        } else {
+            steps += STEPS[i].family == 0u || (families & STEPS[i].family) != 0u ? 1u : 0u;
+        }
     }
     if (!mode.no_progress) {
         ScreensProgressBegin(screen, heading, runner->run_directory, steps, !mode.detailed,
                              mode.detailed);
         (void)ReportSetWatcher(ScreensProgressWatch);
     }
-    RunnerSteps(runner, families, timing, ScreensProgressStep);
+    if (pace_only) {
+        RunnerStepsWhere(runner, IsCellCostStep, timing, ScreensProgressStep);
+    } else {
+        RunnerSteps(runner, families, timing, ScreensProgressStep);
+    }
     (void)ReportSetWatcher(nullptr);
     ScreensProgressEnd();
     RunnerFinish(runner, &mode, timing);
