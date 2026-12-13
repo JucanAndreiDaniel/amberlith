@@ -54,9 +54,35 @@ extern "C" {
 #define UI_ROW_HEIGHT 20u
 #define UI_MARK_LEFT 64u
 
-/// The smallest frame the screens lay out on, the console's; a smaller one gets a line saying so.
+/// The smallest frame the full HD screens lay out on, the console's.
 #define UI_MIN_WIDTH 1280u
 #define UI_MIN_HEIGHT 720u
+/// The smallest frame the compact Simple tier lays out on (GBA 240x160, NDS 256x192,
+/// MD 320x224, PS1 320x240, 3DS 400x240, GC/PS2 640x480, Vita 960x544).
+#define UI_SIMPLE_MIN_WIDTH 240u
+#define UI_SIMPLE_MIN_HEIGHT 160u
+
+/// Responsive layout tier chosen from the framebuffer dimensions.
+typedef enum {
+    UI_TIER_TOO_SMALL = 0,
+    UI_TIER_SIMPLE,
+    UI_TIER_FULL,
+} UiTier;
+
+/// The layout tier for a frame of @p frame_width by @p frame_height pixels.
+UiTier UiTierFor(uint32_t frame_width, uint32_t frame_height);
+
+/// Pixel format written into UiFrame.pixels (RGBA8 by default). Small-RAM consoles with native
+/// 15/16-bit VRAM (GBA Mode 3, NDS MODE_FB0) select BGR555 to draw directly into VRAM with zero
+/// heap allocation.
+typedef enum {
+    UI_PIXEL_RGBA8 = 0,
+    UI_PIXEL_BGR555 = 1,
+    UI_PIXEL_RGB565 = 2,
+} UiPixelFormat;
+
+void UiSetPixelFormat(UiPixelFormat format);
+UiPixelFormat UiGetPixelFormat(void);
 
 /// The bottom of every screen: the band the keys are named on, across the frame's last rows, and
 /// above it the row the countdown is written in. Nothing else is drawn there.
@@ -1209,6 +1235,87 @@ void UiComposePause(const UiFrame *frame, const UiPauseInfo *info, const UiPause
 /// changes: the new screen's top rows first, all of it at the last step.
 #define UI_MOTION_STEPS 6u
 uint32_t UiMotionRows(uint32_t step, uint32_t frame_height);
+
+/// Unified Amberlith bootsplash: shown briefly at startup on both Full (>=1280x720) and Simple
+/// (>=240x160) tiers when launching interactively, skippable by any button or touch tap.
+#define UI_SPLASH_NANOSECONDS 1800000000ull
+
+typedef struct {
+    const char *version;
+    const char *build;
+    const char *target;
+    const char *subtitle;
+} UiSplashInfo;
+
+/// Draws the unified Amberlith bootsplash over the whole frame (Full and Simple tiers).
+/// @p progress_permille ranges from 0 to 1000 for the subtle progress bar.
+void UiComposeSplash(const UiFrame *frame, const UiSplashInfo *info, uint32_t progress_permille);
+
+/// Primary launch chooser: presented after the bootsplash with two large primary choices
+/// (Measure Costs and Benchmarks & Tests), plus Both (clean-room costs first, then benchmarks)
+/// and optional access to detailed suite/family configuration.
+typedef enum {
+    UI_LAUNCH_COSTS = 0,
+    UI_LAUNCH_BENCHMARKS = 1,
+    UI_LAUNCH_BOTH = 2,
+    UI_LAUNCH_CONFIGURE = 3,
+    UI_LAUNCH_CHOICES = 4,
+} UiLaunchChoice;
+
+typedef struct {
+    const char *heading;
+    const char *target;
+    /// Whether this target registers hardware cost probe steps.
+    bool has_cost_steps;
+    /// Whether the Configure Suites option is offered.
+    bool allow_configure;
+    /// True when the program reads no pad (mod): leaves by countdown alone.
+    bool padless;
+} UiLaunchInfo;
+
+typedef struct {
+    UiLaunchChoice cursor;
+    UiLaunchChoice chosen;
+    bool decided;
+    bool changed;
+} UiLaunchState;
+
+enum {
+    UI_LAUNCHER_UP = 1u << 0,
+    UI_LAUNCHER_DOWN = 1u << 1,
+    UI_LAUNCHER_LEFT = 1u << 2,
+    UI_LAUNCHER_RIGHT = 1u << 3,
+    UI_LAUNCHER_SELECT = 1u << 4,
+    UI_LAUNCHER_BEGIN = 1u << 5,
+};
+
+/// Opens the launch chooser: focuses Benchmarks & Tests by default (preserving unattended
+/// compatibility), or Measure Costs / Both when the mode file already asked for it.
+UiLaunchState UiLauncherOpen(const RunMode *from_file, const UiLaunchInfo *info);
+
+/// Steps the launch chooser on one frame's button edges (ignored while settling).
+UiLaunchState UiLauncherStep(UiLaunchState state, uint32_t pressed, uint32_t frame_index,
+                             const UiLaunchInfo *info);
+
+/// Where choice @p choice's card sits on a frame of @p frame_width by @p frame_height pixels
+/// (both Full and Simple tiers); all zeros when unavailable or frame is too small.
+UiRect UiLauncherCardRect(uint32_t frame_width, uint32_t frame_height, UiLaunchChoice choice,
+                          const UiLaunchInfo *info);
+
+/// Handles a touch tap on the launch chooser (Full and Simple tiers).
+UiLaunchState UiLauncherTap(UiLaunchState state, const UiTap *tap, uint32_t frame_width,
+                            uint32_t frame_height, const UiLaunchInfo *info);
+
+/// Applies the chosen launch mode onto @p from_file (sets cost_only / cost_both cleanly).
+RunMode UiLauncherApplyMode(UiLaunchChoice choice, RunMode from_file);
+
+/// Draws the unified launch chooser over the whole frame (Full and Simple tiers).
+void UiComposeLauncher(const UiFrame *frame, const UiLaunchInfo *info, UiLaunchState state,
+                       uint32_t seconds_left);
+
+/// Draws a single static clean-room cost measurement notice frame before quiescing the display
+/// during hardware cost probes (Full and Simple tiers).
+void UiComposeCostQuiet(const UiFrame *frame, const char *heading, const char *target);
 
 #ifdef __cplusplus
 }

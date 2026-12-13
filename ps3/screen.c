@@ -42,6 +42,9 @@ static struct {
     void *io;
     uint32_t width;
     uint32_t height;
+    uint32_t frame_width;
+    uint32_t frame_height;
+    ScreenBackend backend;
     uint32_t *buffers[BUFFERS];
     uint32_t next;
     bool flipped;
@@ -94,23 +97,29 @@ static bool Open(void) {
     if (answer != 0) {
         return Fail("videoGetResolution", answer);
     }
-    if (resolution.width < FRAME_WIDTH || resolution.height < FRAME_HEIGHT) {
+    if (resolution.width < UI_SIMPLE_MIN_WIDTH || resolution.height < UI_SIMPLE_MIN_HEIGHT) {
         snprintf(g_ps3_screen.why, sizeof(g_ps3_screen.why),
                  "the video output is %ux%u, smaller than the screens' %ux%u",
-                 (unsigned)resolution.width, (unsigned)resolution.height, FRAME_WIDTH,
-                 FRAME_HEIGHT);
+                 (unsigned)resolution.width, (unsigned)resolution.height, UI_SIMPLE_MIN_WIDTH,
+                 UI_SIMPLE_MIN_HEIGHT);
         return false;
     }
     g_ps3_screen.width = resolution.width;
     g_ps3_screen.height = resolution.height;
+    const bool full = resolution.width >= FRAME_WIDTH && resolution.height >= FRAME_HEIGHT;
+    g_ps3_screen.frame_width = full ? FRAME_WIDTH : resolution.width;
+    g_ps3_screen.frame_height = full ? FRAME_HEIGHT : resolution.height;
+    g_ps3_screen.backend.width = g_ps3_screen.frame_width;
+    g_ps3_screen.backend.height = g_ps3_screen.frame_height;
     if (g_ps3_screen.io == nullptr) {
         g_ps3_screen.io = memalign(1024u * 1024u, IO_BYTES);
     }
-    g_ps3_screen.composed = calloc(1, (size_t)FRAME_WIDTH * FRAME_HEIGHT * 4u);
+    const size_t composed_bytes =
+        (size_t)g_ps3_screen.frame_width * g_ps3_screen.frame_height * 4u;
+    g_ps3_screen.composed = calloc(1, composed_bytes);
     if (g_ps3_screen.io == nullptr || g_ps3_screen.composed == nullptr) {
         snprintf(g_ps3_screen.why, sizeof(g_ps3_screen.why),
-                 "no memory for the RSX's %u bytes or the frame's %u", IO_BYTES,
-                 FRAME_WIDTH * FRAME_HEIGHT * 4u);
+                 "no memory for the RSX's %u bytes or the frame's %zu", IO_BYTES, composed_bytes);
         return false;
     }
     if (g_ps3_screen.context == nullptr) {
@@ -195,9 +204,9 @@ static bool FrameBegin(UiFrame *frame) {
         return false;
     }
     frame->pixels = g_ps3_screen.composed;
-    frame->width = FRAME_WIDTH;
-    frame->height = FRAME_HEIGHT;
-    frame->pitch = FRAME_WIDTH * 4u;
+    frame->width = g_ps3_screen.frame_width;
+    frame->height = g_ps3_screen.frame_height;
+    frame->pitch = g_ps3_screen.frame_width * 4u;
     return true;
 }
 
@@ -227,15 +236,17 @@ static void FrameEnd(void) {
         WaitFlip();
     }
     uint32_t *const buffer = g_ps3_screen.buffers[g_ps3_screen.next];
-    const uint32_t left = (g_ps3_screen.width - FRAME_WIDTH) / 2u;
-    const uint32_t top = (g_ps3_screen.height - FRAME_HEIGHT) / 2u;
+    const uint32_t fw = g_ps3_screen.frame_width;
+    const uint32_t fh = g_ps3_screen.frame_height;
+    const uint32_t left = (g_ps3_screen.width - fw) / 2u;
+    const uint32_t top = (g_ps3_screen.height - fh) / 2u;
     // The PPU reads the four bytes R, G, B, A as the word 0xRRGGBBAA, which shifted down a byte
     // is the output's 0x00RRGGBB: a load, a shift and a store a pixel.
     static_assert(__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__, "the PPU is big-endian");
-    for (uint32_t y = 0; y < FRAME_HEIGHT; ++y) {
-        const uint8_t *from = g_ps3_screen.composed + (size_t)y * FRAME_WIDTH * 4u;
+    for (uint32_t y = 0; y < fh; ++y) {
+        const uint8_t *from = g_ps3_screen.composed + (size_t)y * fw * 4u;
         uint32_t *const row = buffer + (size_t)(top + y) * g_ps3_screen.width + left;
-        for (uint32_t x = 0; x < FRAME_WIDTH; ++x, from += 4) {
+        for (uint32_t x = 0; x < fw; ++x, from += 4) {
             uint32_t rgba = 0;
             memcpy(&rgba, from, sizeof(rgba));
             row[x] = rgba >> 8;
@@ -366,7 +377,10 @@ static const ScreenBackend BACKEND = {
 };
 
 const ScreenBackend *Ps3Screen(void) {
-    return &BACKEND;
+    if (g_ps3_screen.backend.open == nullptr) {
+        g_ps3_screen.backend = BACKEND;
+    }
+    return &g_ps3_screen.backend;
 }
 
 const char *Ps3ScreenWhy(void) {

@@ -35,6 +35,12 @@ bool ScreenIsUp(void);
 /// Everything ScreenUp made, last first, once the queue has finished. Safe when nothing is up.
 void ScreenDown(void);
 
+/// The unified Amberlith bootsplash, shown briefly before the padless start screen.
+void ScreenSplash(const UiSplashInfo *info);
+
+/// Draws one static clean-room cost measurement notice frame.
+void ScreenShowCostQuiet(const char *heading, const char *target);
+
 /// The start screen for UI_START_NANOSECONDS, a frame a second as its countdown goes.
 void ScreenStart(const UiStartInfo *info, UiStartState state);
 

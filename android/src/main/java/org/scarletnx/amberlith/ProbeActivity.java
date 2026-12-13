@@ -25,6 +25,7 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -59,16 +60,23 @@ import org.json.JSONObject;
  */
 public final class ProbeActivity extends Activity {
     private static final AtomicBoolean headlessStarted = new AtomicBoolean();
-    private static final int BG_DARK = 0xFF121418;
-    private static final int CARD_DARK = 0xFF1C2028;
-    private static final int LOG_BG = 0xFF0C0E12;
-    private static final int TEXT_PRIMARY = 0xFFECEFF4;
-    private static final int TEXT_MUTED = 0xFF9AA5B4;
-    private static final int ACCENT_BLUE = 0xFF2563EB;
-    private static final int ACCENT_GREEN = 0xFF059669;
-    private static final int ACCENT_RED = 0xFFDC2626;
-    private static final int BTN_SLATE = 0xFF2D3340;
-    private static final int BTN_DISABLED = 0xFF232730;
+    // Unified Amberlith YoRHa palette matching source/ui.c.
+    private static final int BG_DARK = 0xFFDAD6BE;
+    private static final int CARD_DARK = 0xFFCFCCB4;
+    private static final int LOG_BG = 0xFF141416;
+    private static final int TEXT_PRIMARY = 0xFF45413A;
+    private static final int TEXT_MUTED = 0xFF6F6B5D;
+    private static final int TEXT_ON_DARK = 0xFFE6E4DC;
+    private static final int ACCENT_BLUE = 0xFF8A6A2A;
+    private static final int ACCENT_GREEN = 0xFF4A7040;
+    private static final int ACCENT_RED = 0xFFA5473C;
+    private static final int BTN_SLATE = 0xFF45413A;
+    private static final int BTN_BOTH = 0xFF5D574B;
+    private static final int BTN_DISABLED = 0xFFB4B09C;
+
+    private static final int MODE_COSTS = 0;
+    private static final int MODE_BENCHMARKS = 1;
+    private static final int MODE_BOTH = 2;
 
     private final AtomicBoolean running = new AtomicBoolean();
     private Env env;
@@ -83,6 +91,7 @@ public final class ProbeActivity extends Activity {
     private ScrollView logScroll;
     private Button btnGpuProbe;
     private Button btnFullQuick;
+    private Button btnBoth;
     private Button btnShare;
     private Button btnCopy;
 
@@ -198,11 +207,11 @@ public final class ProbeActivity extends Activity {
         Button b = new Button(this);
         b.setText(label);
         b.setAllCaps(false);
-        b.setTextColor(TEXT_PRIMARY);
+        b.setTextColor(TEXT_ON_DARK);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setBackground(roundedBox(color, 10));
-        b.setPadding(dp(12), dp(10), dp(12), dp(10));
+        b.setBackground(roundedBox(color, 8));
+        b.setPadding(dp(12), dp(12), dp(12), dp(12));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         lp.setMargins(dp(4), dp(4), dp(4), dp(4));
         b.setLayoutParams(lp);
@@ -211,16 +220,16 @@ public final class ProbeActivity extends Activity {
 
     private void setButtonEnabled(Button b, boolean enabled, int activeColor) {
         b.setEnabled(enabled);
-        b.setBackground(roundedBox(enabled ? activeColor : BTN_DISABLED, 10));
-        b.setTextColor(enabled ? TEXT_PRIMARY : 0xFF6B7280);
+        b.setBackground(roundedBox(enabled ? activeColor : BTN_DISABLED, 8));
+        b.setTextColor(enabled ? TEXT_ON_DARK : TEXT_MUTED);
     }
 
     @SuppressWarnings("deprecation")
     private void styleWindow() {
         Window w = getWindow();
         if (w != null) {
-            w.setStatusBarColor(BG_DARK);
-            w.setNavigationBarColor(BG_DARK);
+            w.setStatusBarColor(TEXT_PRIMARY);
+            w.setNavigationBarColor(TEXT_PRIMARY);
         }
     }
 
@@ -259,10 +268,10 @@ public final class ProbeActivity extends Activity {
         container.addView(headerCard, cardLp);
 
         TextView title = new TextView(this);
-        title.setText("Amberlith GPU Probe");
+        title.setText("AMBERLITH  /  ANDROID");
         title.setTextColor(TEXT_PRIMARY);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         headerCard.addView(title);
 
         TextView deviceLine = new TextView(this);
@@ -275,20 +284,37 @@ public final class ProbeActivity extends Activity {
 
         gpuHeaderView = new TextView(this);
         gpuHeaderView.setText("Detecting GPU...");
-        gpuHeaderView.setTextColor(0xFF93C5FD);
+        gpuHeaderView.setTextColor(ACCENT_BLUE);
         gpuHeaderView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         gpuHeaderView.setTypeface(Typeface.MONOSPACE);
         gpuHeaderView.setPadding(0, dp(4), 0, 0);
         headerCard.addView(gpuHeaderView);
 
-        // Action buttons row 1
+        // Two large primary launch choices: Measure Costs | Benchmarks & Tests
         LinearLayout row1 = new LinearLayout(this);
         row1.setOrientation(LinearLayout.HORIZONTAL);
-        btnGpuProbe = makeButton("Run GPU Probe", ACCENT_BLUE);
-        btnFullQuick = makeButton("Run Full Quick", BTN_SLATE);
+        btnGpuProbe = makeButton("Measure Costs\nClean-room probes", ACCENT_BLUE);
+        btnFullQuick = makeButton("Benchmarks & Tests\nFull conformance", BTN_SLATE);
+        btnGpuProbe.setMinHeight(dp(64));
+        btnFullQuick.setMinHeight(dp(64));
         row1.addView(btnGpuProbe);
         row1.addView(btnFullQuick);
         container.addView(row1);
+
+        // Both: clean-room cost probes first while cold, then benchmarks & tests
+        btnBoth = new Button(this);
+        btnBoth.setText("Both — Measure Costs First, Then Benchmarks & Tests");
+        btnBoth.setAllCaps(false);
+        btnBoth.setTextColor(TEXT_ON_DARK);
+        btnBoth.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        btnBoth.setTypeface(Typeface.DEFAULT_BOLD);
+        btnBoth.setBackground(roundedBox(BTN_BOTH, 8));
+        btnBoth.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams bothLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bothLp.setMargins(dp(4), dp(4), dp(4), dp(4));
+        btnBoth.setLayoutParams(bothLp);
+        container.addView(btnBoth);
 
         // Action buttons row 2
         LinearLayout row2 = new LinearLayout(this);
@@ -306,7 +332,7 @@ public final class ProbeActivity extends Activity {
 
         // Status banner
         statusBanner = new TextView(this);
-        statusBanner.setBackground(roundedBox(CARD_DARK, 10));
+        statusBanner.setBackground(roundedBox(CARD_DARK, 8));
         statusBanner.setPadding(dp(12), dp(9), dp(12), dp(9));
         statusBanner.setTextColor(TEXT_PRIMARY);
         statusBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -314,30 +340,73 @@ public final class ProbeActivity extends Activity {
         statusBanner.setGravity(Gravity.CENTER_VERTICAL);
         statusBanner.setText(files == null
             ? getString(R.string.no_storage)
-            : "Ready — tap Run GPU Probe (Adreno + Mali, ~2s)");
+            : "Ready — choose Measure Costs, Benchmarks & Tests, or Both");
         LinearLayout.LayoutParams bannerLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         bannerLp.bottomMargin = dp(8);
         container.addView(statusBanner, bannerLp);
 
-        // Live scrolling monospace log
+        // Live scrolling monospace log (dark YoRHa run palette)
         logScroll = new ScrollView(this);
-        logScroll.setBackground(roundedBox(LOG_BG, 10));
+        logScroll.setBackground(roundedBox(LOG_BG, 8));
         logScroll.setPadding(dp(10), dp(8), dp(10), dp(8));
         logView = new TextView(this);
-        logView.setTextColor(0xFFD8DEE9);
+        logView.setTextColor(TEXT_ON_DARK);
         logView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         logView.setTypeface(Typeface.MONOSPACE);
         logView.setTextIsSelectable(true);
-        logView.setText("Tap 'Run GPU Probe' to collect Adreno / Mali identity, Vulkan capabilities,\n"
-            + "AHardwareBuffer gralloc layouts and kernel driver properties.\n\n"
-            + "When finished, tap 'Share / Save Report' to export report.jsonl or\n"
-            + "'Copy Summary' to paste results into Discord or GitHub.\n");
+        logView.setText("Measure Costs: clean-room hardware/GPU probes (skips judge, audio & demos,\n"
+            + "with UI redraws quieted during measurement).\n\n"
+            + "Benchmarks & Tests: full conformance and benchmark suite.\n"
+            + "Both: runs clean-room cost probes first while cold, then benchmarks.\n");
         logScroll.addView(logView, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         container.addView(logScroll, scrollLp);
+
+        // Brief unified YoRHa bootsplash overlay (tap anywhere to skip, auto-dismisses in 1.6s)
+        LinearLayout splash = new LinearLayout(this);
+        splash.setOrientation(LinearLayout.VERTICAL);
+        splash.setGravity(Gravity.CENTER);
+        splash.setBackgroundColor(BG_DARK);
+        splash.setPadding(dp(24), dp(24), dp(24), dp(24));
+        ImageView emblem = new ImageView(this);
+        emblem.setImageResource(R.mipmap.ic_launcher);
+        LinearLayout.LayoutParams emblemLp = new LinearLayout.LayoutParams(dp(112), dp(112));
+        emblemLp.bottomMargin = dp(14);
+        emblem.setLayoutParams(emblemLp);
+        splash.addView(emblem);
+        TextView wordmark = new TextView(this);
+        wordmark.setText("AMBERLITH");
+        wordmark.setTextColor(TEXT_PRIMARY);
+        wordmark.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30);
+        wordmark.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        wordmark.setGravity(Gravity.CENTER);
+        splash.addView(wordmark);
+        TextView splashSub = new TextView(this);
+        splashSub.setText("Android  •  Hardware & Conformance Probe");
+        splashSub.setTextColor(TEXT_MUTED);
+        splashSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        splashSub.setTypeface(Typeface.MONOSPACE);
+        splashSub.setPadding(0, dp(8), 0, dp(24));
+        splashSub.setGravity(Gravity.CENTER);
+        splash.addView(splashSub);
+        TextView splashHint = new TextView(this);
+        splashHint.setText("Tap anywhere to continue");
+        splashHint.setTextColor(TEXT_MUTED);
+        splashHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        splashHint.setGravity(Gravity.CENTER);
+        splash.addView(splashHint);
+        root.addView(splash, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        Runnable dismissSplash = () -> {
+            if (splash.getParent() != null) {
+                root.removeView(splash);
+            }
+        };
+        splash.setOnClickListener(v -> dismissSplash.run());
+        splash.postDelayed(dismissSplash, 1600L);
 
         setContentView(root);
         env = new Env(this, root);
@@ -345,11 +414,13 @@ public final class ProbeActivity extends Activity {
         if (files == null || folder == null) {
             setButtonEnabled(btnGpuProbe, false, ACCENT_BLUE);
             setButtonEnabled(btnFullQuick, false, BTN_SLATE);
+            setButtonEnabled(btnBoth, false, BTN_BOTH);
             return;
         }
 
-        btnGpuProbe.setOnClickListener(v -> startInteractiveRun(true));
-        btnFullQuick.setOnClickListener(v -> startInteractiveRun(false));
+        btnGpuProbe.setOnClickListener(v -> startInteractiveRun(MODE_COSTS));
+        btnFullQuick.setOnClickListener(v -> startInteractiveRun(MODE_BENCHMARKS));
+        btnBoth.setOnClickListener(v -> startInteractiveRun(MODE_BOTH));
         btnShare.setOnClickListener(v -> shareAndSaveReport());
         btnCopy.setOnClickListener(v -> copySummaryToClipboard());
 
@@ -386,8 +457,10 @@ public final class ProbeActivity extends Activity {
         }, "amberlith-gpu-header").start();
     }
 
-    private void startInteractiveRun(boolean gpuOnly) {
+    private void startInteractiveRun(int runMode) {
         if (!running.compareAndSet(false, true)) return;
+        final boolean costOnly = (runMode == MODE_COSTS);
+        final boolean both = (runMode == MODE_BOTH);
         synchronized (uiLog) {
             uiLog.setLength(0);
             summaryNotes.clear();
@@ -401,34 +474,44 @@ public final class ProbeActivity extends Activity {
         runStartMs = System.currentTimeMillis();
         setButtonEnabled(btnGpuProbe, false, ACCENT_BLUE);
         setButtonEnabled(btnFullQuick, false, BTN_SLATE);
+        setButtonEnabled(btnBoth, false, BTN_BOTH);
         setButtonEnabled(btnShare, false, ACCENT_GREEN);
         setButtonEnabled(btnCopy, false, BTN_SLATE);
-        statusBanner.setBackground(roundedBox(0xFF1E3A5F, 10));
-        statusBanner.setText(gpuOnly
-            ? "Running GPU Probe (Adreno + Mali)..."
-            : "Running Full Quick suite (this takes a bit longer)...");
-        logView.setText(gpuOnly
-            ? "Starting fast GPU probe (adreno + mali)...\n"
-            : "Starting full quick run...\n");
+        statusBanner.setBackground(roundedBox(TEXT_PRIMARY, 8));
+        statusBanner.setTextColor(TEXT_ON_DARK);
+        statusBanner.setText(costOnly
+            ? "Measuring hardware costs (clean-room, UI quiet)..."
+            : both
+                ? "Running Both: clean-room cost probes first, then benchmarks..."
+                : "Running Benchmarks & Tests...");
+        logView.setText(costOnly
+            ? "Clean-room hardware cost probe active (UI redraws quieted until complete)...\n"
+            : both
+                ? "Phase 1: clean-room hardware cost probes (UI quiet)...\n"
+                : "Starting Benchmarks & Tests...\n");
 
         new Thread(() -> {
-            Engine.setLogListener(line -> handleLiveLine(line, gpuOnly));
+            // In clean-room cost-only mode, buffer log lines without scheduling UI redraws until
+            // measurement finishes and flushes report.jsonl.
+            Engine.setLogListener(line -> handleLiveLine(line, costOnly, costOnly));
             int failed = -1;
             Throwable error = null;
             try {
-                if (!gpuOnly) {
+                if (costOnly) {
+                    failed = Engine.runGpuProbe(env, amberlithFolder.getPath(), getCacheDir().getPath(),
+                        deviceDescription());
+                } else {
                     if (!amberlithFolder.isDirectory() && !amberlithFolder.mkdirs()) {
                         throw new IOException("cannot make " + amberlithFolder);
                     }
                     File mode = new File(amberlithFolder, "mode");
                     try (FileOutputStream out = new FileOutputStream(mode)) {
-                        out.write("quick\n".getBytes(StandardCharsets.UTF_8));
+                        String words = both ? "quick costboth\n" : "quick\n";
+                        out.write(words.getBytes(StandardCharsets.UTF_8));
                     }
+                    failed = Engine.run(env, amberlithFolder.getPath(), getCacheDir().getPath(),
+                        deviceDescription());
                 }
-                String device = deviceDescription();
-                failed = gpuOnly
-                    ? Engine.runGpuProbe(env, amberlithFolder.getPath(), getCacheDir().getPath(), device)
-                    : Engine.run(env, amberlithFolder.getPath(), getCacheDir().getPath(), device);
             } catch (Throwable t) {
                 error = t;
                 Log.e("amberlith", "interactive run stopped: " + Outcome.describe(t), t);
@@ -437,7 +520,7 @@ public final class ProbeActivity extends Activity {
             }
             long elapsedMs = System.currentTimeMillis() - runStartMs;
             File report = resolveLatestReport(amberlithFolder);
-            String summary = buildSummaryText(gpuOnly, elapsedMs, report);
+            String summary = buildSummaryText(costOnly, elapsedMs, report);
             int finalFailed = failed;
             Throwable finalError = error;
             runOnUiThread(() -> {
@@ -447,15 +530,17 @@ public final class ProbeActivity extends Activity {
                 flushUiLogNow();
                 setButtonEnabled(btnGpuProbe, true, ACCENT_BLUE);
                 setButtonEnabled(btnFullQuick, true, BTN_SLATE);
+                setButtonEnabled(btnBoth, true, BTN_BOTH);
                 setButtonEnabled(btnShare, report != null && report.isFile(), ACCENT_GREEN);
                 setButtonEnabled(btnCopy, !summary.isEmpty(), BTN_SLATE);
+                statusBanner.setTextColor(TEXT_ON_DARK);
                 if (finalError != null || finalFailed < 0) {
-                    statusBanner.setBackground(roundedBox(ACCENT_RED, 10));
+                    statusBanner.setBackground(roundedBox(ACCENT_RED, 8));
                     statusBanner.setText("Probe failed: "
                         + (finalError != null ? Outcome.describe(finalError) : "engine returned -1"));
                 } else {
                     int color = liveFailed > 0 || liveCrashed > 0 ? ACCENT_RED : ACCENT_GREEN;
-                    statusBanner.setBackground(roundedBox(color, 10));
+                    statusBanner.setBackground(roundedBox(color, 8));
                     statusBanner.setText(String.format(Locale.ROOT,
                         "Done in %.1fs — %d passed, %d failed, %d skipped%s",
                         elapsedMs / 1000.0, livePassed, liveFailed, liveSkipped,
@@ -465,7 +550,7 @@ public final class ProbeActivity extends Activity {
         }, "amberlith-ui-run").start();
     }
 
-    private void handleLiveLine(String line, boolean gpuOnly) {
+    private void handleLiveLine(String line, boolean gpuOnly, boolean quietUi) {
         if (line == null || line.isEmpty()) return;
         String formatted = null;
         if (line.startsWith("{")) {
@@ -538,7 +623,7 @@ public final class ProbeActivity extends Activity {
             schedule = !pendingFlush;
             pendingFlush = true;
         }
-        if (schedule) {
+        if (schedule && !quietUi) {
             runOnUiThread(this::flushUiLogNow);
         }
     }

@@ -292,6 +292,10 @@ support	every screen's first frame is the one pinned	judge	none	-	host
 support	the word deterministic asks for one thread of one core, and no other does	judge	none	-	host,ps3
 support	a run's work is spread over the machine's cores, and deterministic makes them one	judge	none	-	host,ps3
 support	a launch spreads its work over its frontend's cores, one under deterministic, and its report says which	judge	none	-	host
+support	costonly and costboth parse cleanly, GUI mode is default, and headless mode files bypass the bootsplash and launcher	judge	none	-	host
+support	the unified bootsplash, launch chooser and Simple tier render cleanly across every target size from 240x160 to 1280x720	judge	none	-	host
+support	the bootsplash skips on input, the launcher picks Measure Costs, and the quiet notice draws one frame	judge	none	-	host
+support	costonly runs only hardware cost probes quietly and costboth runs them first before benchmarks	judge	none	-	host
 reference	clip space origin is the middle of the target	judge	none	-	nro,ounce,host,ps3
 reference	clip space plus y is the top of the target	judge	none	-	nro,ounce,host,ps3
 reference	clip space minus y is the bottom of the target	judge	none	-	nro,ounce,host,ps3

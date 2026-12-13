@@ -108,6 +108,11 @@ extern "C" {
 ///             and the graphics unit, each timed several times over and none judged yet. Only
 ///             when named, and `all` leaves it out: its numbers want a machine doing nothing
 ///             else, and it adds two minutes to a run.
+///   costonly  clean-room hardware cost-probe mode: runs only hardware cost probe steps (skipping
+///             selfcheck, support, reference, audio, demos and all non-cost suites) with the
+///             screen quiesced during measurement so nothing pollutes caches, timers or thermals.
+///   costboth  runs clean-room hardware cost probes first while cold and unpolluted, flushes
+///             their output, and then runs the conformance and benchmark suites.
 ///
 /// Eight that are not words, and the game level's shape. `level=<n>`, a level of the game family's
 /// Wimsy scene (wimsyref.h), a whole number from 0 to WIMSY_LEVELS - 1, one word a level: the run
@@ -235,9 +240,9 @@ typedef enum {
 /// Room for every word ModeKey writes with all of them on, `frames=` and `vram=` at their widest,
 /// `machine=` with a name and a version as long as they may be, MODE_SKIPS_MAX `skip=` words at
 /// their longest, six `level=` words, every key of the game level's shape off its default at its
-/// widest, `demo`, `deterministic`, `music` and `pace`, 485 characters: the support suite holds the
-/// widest to it, and the journal's fields are sized from it (journal.h, JOURNAL_MODE_MAX).
-#define MODE_KEY_MAX 496u
+/// widest, `costboth`, `costonly`, `demo`, `deterministic`, `music` and `pace`: the support suite
+/// holds the widest to it, and the journal's fields are sized from it (journal.h, JOURNAL_MODE_MAX).
+#define MODE_KEY_MAX 520u
 
 /// How many `skip=<suite>` words a mode file may have, and the longest suite name one takes: every
 /// suite Amberlith has fits, the longest today twelve characters.
@@ -330,6 +335,10 @@ typedef struct {
     bool hooks;
     /// The word `listen`: the listening sequence, and the audio family with it.
     bool listen;
+    /// The word `costonly`: clean-room hardware cost probes only, skipping judge/audio/demos.
+    bool cost_only;
+    /// The word `costboth`: clean-room hardware cost probes first, then benchmarks and tests.
+    bool cost_both;
     /// The family words in the file, whether or not this build has them.
     uint32_t families_named;
     /// The word `all`: every family the frontend has but MODE_FAMILIES_NOT_ALL, with the ones
@@ -417,6 +426,15 @@ bool ModeAsksPad(const RunMode *mode);
 
 /// Whether the run opens the browser: the word `browse` in a detailed run.
 bool ModeOpensBrowser(const RunMode *mode);
+
+/// Whether this launch shows the unified bootsplash: a detailed run that has a window and is not
+/// overridden by an automated headless mode (`quick` or `nowindow`).
+bool ModeShowsBootsplash(const RunMode *mode);
+
+/// Whether this launch shows the interactive two-choice launcher (Measure Costs / Benchmarks &
+/// Tests / Both): a detailed run with a window that did not already choose `browse`, `costonly`
+/// or `costboth` in the mode file.
+bool ModeShowsLauncher(const RunMode *mode);
 
 /// The families @p mode names among the @p present ones: its family words, and with `all` every
 /// present family but MODE_FAMILIES_NOT_ALL. Nought when it names none.

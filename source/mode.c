@@ -126,6 +126,14 @@ static void Take(RunMode *mode, const char *word, bool cut) {
             mode->listen = true;
             return;
         }
+        if (strcmp(word, "costonly") == 0) {
+            mode->cost_only = true;
+            return;
+        }
+        if (strcmp(word, "costboth") == 0) {
+            mode->cost_both = true;
+            return;
+        }
         if (strcmp(word, "all") == 0) {
             mode->all = true;
             return;
@@ -533,6 +541,9 @@ static size_t StartsWithNamed(const char *text, size_t length) {
 /// is the one that knows to write a word first.
 static void Decide(RunMode *mode) {
     mode->detailed = mode->detailed || !mode->quick;
+    if (mode->cost_both) {
+        mode->cost_only = false;
+    }
 }
 
 RunMode ModeFromText(const char *text) {
@@ -580,6 +591,14 @@ RunMode ModeAtLaunch(const char *text, bool detailed_button_held) {
 
 bool ModeOpensBrowser(const RunMode *mode) {
     return mode != NULL && mode->browse && mode->detailed;
+}
+
+bool ModeShowsBootsplash(const RunMode *mode) {
+    return mode != NULL && mode->detailed && !mode->no_window && !ModeOpensBrowser(mode);
+}
+
+bool ModeShowsLauncher(const RunMode *mode) {
+    return ModeShowsBootsplash(mode) && !mode->cost_only && !mode->cost_both;
 }
 
 bool ModeAsksPad(const RunMode *mode) {
@@ -797,6 +816,15 @@ static void Describe(char *out, size_t out_size, const RunMode *mode, uint32_t p
     if (mode->listen) {
         const size_t used = strlen(out);
         snprintf(out + used, out_size - used, "; listening sequence");
+    }
+    if (mode->cost_only) {
+        const size_t used = strlen(out);
+        snprintf(out + used, out_size - used, "; costonly: clean-room hardware cost probes only");
+    }
+    if (mode->cost_both) {
+        const size_t used = strlen(out);
+        snprintf(out + used, out_size - used,
+                 "; costboth: clean-room hardware cost probes first, then benchmarks");
     }
     if (mode->no_progress) {
         const size_t used = strlen(out);
@@ -1027,6 +1055,8 @@ size_t ModeKey(char *out, size_t out_size, const RunMode *mode) {
         { (mode->families_named & MODE_FAMILY_AUDIO) != 0u, "audio" },
         { shape_off[WIMSY_SHAPE_BINDS], shape_words[WIMSY_SHAPE_BINDS] },
         { (mode->families_named & MODE_FAMILY_CLOCKS) != 0u, "clocks" },
+        { mode->cost_both, "costboth" },
+        { mode->cost_only, "costonly" },
         { (mode->families_named & MODE_FAMILY_CPU) != 0u, "cpu" },
         { shape_off[WIMSY_SHAPE_CROWD], shape_words[WIMSY_SHAPE_CROWD] },
         { (mode->families_named & MODE_FAMILY_DEMO) != 0u, "demo" },
@@ -1194,6 +1224,8 @@ RunMode ModeWithChosen(RunMode from_file, const char *chosen) {
     mode.families_named = screen.families_named;
     mode.all = screen.all;
     mode.listen = screen.listen;
+    mode.cost_only = screen.cost_only;
+    mode.cost_both = screen.cost_both;
     mode.every_case = screen.every_case;
     mode.no_timing = screen.no_timing;
     mode.stress = screen.stress;

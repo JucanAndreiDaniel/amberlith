@@ -84,9 +84,29 @@ static const Look RUN = {
 // game's thread data as libnx's.
 #ifdef AMBERLITH_ONE_THREAD
 static const Look *g_look = &MENU;
+static UiPixelFormat g_pixel_format = UI_PIXEL_RGBA8;
 #else
 static _Thread_local const Look *g_look = &MENU;
+static _Thread_local UiPixelFormat g_pixel_format = UI_PIXEL_RGBA8;
 #endif
+
+UiTier UiTierFor(uint32_t frame_width, uint32_t frame_height) {
+    if (frame_width >= UI_MIN_WIDTH && frame_height >= UI_MIN_HEIGHT) {
+        return UI_TIER_FULL;
+    }
+    if (frame_width >= UI_SIMPLE_MIN_WIDTH && frame_height >= UI_SIMPLE_MIN_HEIGHT) {
+        return UI_TIER_SIMPLE;
+    }
+    return UI_TIER_TOO_SMALL;
+}
+
+void UiSetPixelFormat(UiPixelFormat format) {
+    g_pixel_format = format;
+}
+
+UiPixelFormat UiGetPixelFormat(void) {
+    return g_pixel_format;
+}
 
 #define BACKGROUND (g_look->page)
 #define TEXT (g_look->ink)
@@ -110,6 +130,20 @@ const uint8_t *UiPixel(const UiFrame *frame, uint32_t x, uint32_t y) {
 
 static void PutPixel(const UiFrame *frame, uint32_t x, uint32_t y, const uint8_t colour[4]) {
     if (x >= frame->width || y >= frame->height) {
+        return;
+    }
+    if (g_pixel_format == UI_PIXEL_BGR555) {
+        const uint16_t bgr = (uint16_t)(((uint16_t)(colour[0] >> 3) & 0x1Fu) |
+                                        (((uint16_t)(colour[1] >> 3) & 0x1Fu) << 5) |
+                                        (((uint16_t)(colour[2] >> 3) & 0x1Fu) << 10) | 0x8000u);
+        memcpy(frame->pixels + (size_t)y * frame->pitch + (size_t)x * 2u, &bgr, sizeof(bgr));
+        return;
+    }
+    if (g_pixel_format == UI_PIXEL_RGB565) {
+        const uint16_t rgb = (uint16_t)((((uint16_t)(colour[0] >> 3) & 0x1Fu) << 11) |
+                                        (((uint16_t)(colour[1] >> 2) & 0x3Fu) << 5) |
+                                        ((uint16_t)(colour[2] >> 3) & 0x1Fu));
+        memcpy(frame->pixels + (size_t)y * frame->pitch + (size_t)x * 2u, &rgb, sizeof(rgb));
         return;
     }
     memcpy(frame->pixels + (size_t)y * frame->pitch + (size_t)x * 4u, colour, 4u);
@@ -1074,10 +1108,31 @@ static uint32_t GroupOnRow(const UiRun *run, uint32_t line) {
     return UINT32_MAX;
 }
 
+static UiState TapStepSimple(UiState state, const UiTap *tap, const UiRun *run,
+                               uint32_t frame_width, uint32_t frame_height);
+static void ComposeResultsSimple(const UiFrame *frame, const UiRun *run, UiState state);
+static void ComposeCountdownSimple(const UiFrame *frame, uint32_t seconds_left, bool padless);
+static void ComposeStartSimple(const UiFrame *frame, const UiStartInfo *info, UiStartState state,
+                               uint32_t seconds_left);
+static UiStartState StartTapSimple(UiStartState state, const UiTap *tap, uint32_t frame_width,
+                                   uint32_t frame_height, const UiStartInfo *info);
+static void ComposeResumeSimple(const UiFrame *frame, const UiResumeInfo *info, UiResumeState state,
+                                uint32_t seconds_left);
+static UiResumeState ResumeTapSimple(UiResumeState state, const UiTap *tap, uint32_t frame_width,
+                                     uint32_t frame_height);
+static void ComposeProgressSimple(const UiFrame *frame, const UiProgress *progress);
+
 UiState UiTapStep(UiState state, const UiTap *tap, const UiRun *run, uint32_t frame_width,
                   uint32_t frame_height) {
-    if (tap == NULL || frame_width < UI_MIN_WIDTH || frame_height < UI_MIN_HEIGHT) {
+    if (tap == NULL) {
         return state;
+    }
+    const UiTier tier = UiTierFor(frame_width, frame_height);
+    if (tier == UI_TIER_TOO_SMALL) {
+        return state;
+    }
+    if (tier == UI_TIER_SIMPLE) {
+        return TapStepSimple(state, tap, run, frame_width, frame_height);
     }
     UiKey keys[UI_FOOT_KEYS];
     const uint32_t count = UiResultsKeys(run, state, keys);
@@ -1337,6 +1392,10 @@ static const uint8_t *BackdropOf(const UiFrame *frame) {
 /// the rest.
 static void Backdrop(const UiFrame *frame, uint32_t x, uint32_t y, uint32_t width,
                      uint32_t height) {
+    if (g_pixel_format != UI_PIXEL_RGBA8) {
+        Page(frame, x, y, width, height);
+        return;
+    }
     const uint8_t *const page = BackdropOf(frame);
     for (uint32_t row = y; row < y + height && row < frame->height; ++row) {
         uint8_t *const line = frame->pixels + (size_t)row * frame->pitch;
@@ -2126,11 +2185,14 @@ void UiCompose(const UiFrame *frame, const UiRun *run, UiState state,
         return;
     }
     g_look = &MENU;
-    // Every subtraction in the layout is from a frame at least this big; a smaller one would
-    // wrap round and draw a line four thousand million pixels long.
-    if (frame->width < UI_MIN_WIDTH || frame->height < UI_MIN_HEIGHT) {
+    const UiTier tier = UiTierFor(frame->width, frame->height);
+    if (tier == UI_TIER_TOO_SMALL) {
         Page(frame, 0, 0, frame->width, frame->height);
         UiText(frame, 0, 0, 1, TEXT, "frame too small");
+        return;
+    }
+    if (tier == UI_TIER_SIMPLE) {
+        ComposeResultsSimple(frame, run, state);
         return;
     }
     ResultsHead(frame, run, state);
@@ -2194,8 +2256,15 @@ static void DrawCountdown(const UiFrame *frame, const char *line) {
 }
 
 void UiComposeCountdown(const UiFrame *frame, uint32_t seconds_left, bool padless) {
-    if (frame == NULL || frame->pixels == NULL || frame->width < UI_MIN_WIDTH ||
-        frame->height < UI_MIN_HEIGHT || seconds_left == 0u) {
+    if (frame == NULL || frame->pixels == NULL || seconds_left == 0u) {
+        return;
+    }
+    const UiTier tier = UiTierFor(frame->width, frame->height);
+    if (tier == UI_TIER_TOO_SMALL) {
+        return;
+    }
+    if (tier == UI_TIER_SIMPLE) {
+        ComposeCountdownSimple(frame, seconds_left, padless);
         return;
     }
     g_look = &MENU;
@@ -2659,9 +2728,14 @@ void UiComposeStart(const UiFrame *frame, const UiStartInfo *info, UiStartState 
         return;
     }
     g_look = &MENU;
-    if (frame->width < UI_MIN_WIDTH || frame->height < UI_MIN_HEIGHT) {
+    const UiTier tier = UiTierFor(frame->width, frame->height);
+    if (tier == UI_TIER_TOO_SMALL) {
         Page(frame, 0, 0, frame->width, frame->height);
         UiText(frame, 0, 0, 1, TEXT, "frame too small");
+        return;
+    }
+    if (tier == UI_TIER_SIMPLE) {
+        ComposeStartSimple(frame, info, state, seconds_left);
         return;
     }
     // A program that reads no pad, or has no browser, has no tab to go to: the title stands where
@@ -2692,9 +2766,15 @@ void UiComposeStart(const UiFrame *frame, const UiStartInfo *info, UiStartState 
 
 UiStartState UiStartTap(UiStartState state, const UiTap *tap, uint32_t frame_width,
                         uint32_t frame_height, const UiStartInfo *info) {
-    if (tap == NULL || info == NULL || state.begun || frame_width < UI_MIN_WIDTH ||
-        frame_height < UI_MIN_HEIGHT) {
+    if (tap == NULL || info == NULL || state.begun) {
         return state;
+    }
+    const UiTier tier = UiTierFor(frame_width, frame_height);
+    if (tier == UI_TIER_TOO_SMALL) {
+        return state;
+    }
+    if (tier == UI_TIER_SIMPLE) {
+        return StartTapSimple(state, tap, frame_width, frame_height, info);
     }
     const UiTab tab = info->no_browser ? UI_TABS : TabAt(tap);
     if (tab != UI_TABS) {
@@ -2788,11 +2868,17 @@ void UiComposeResume(const UiFrame *frame, const UiResumeInfo *info, UiResumeSta
         return;
     }
     g_look = &MENU;
-    Page(frame, 0, 0, frame->width, frame->height);
-    if (frame->width < UI_MIN_WIDTH || frame->height < UI_MIN_HEIGHT) {
+    const UiTier tier = UiTierFor(frame->width, frame->height);
+    if (tier == UI_TIER_TOO_SMALL) {
+        Page(frame, 0, 0, frame->width, frame->height);
         UiText(frame, 0, 0, 1, TEXT, "frame too small");
         return;
     }
+    if (tier == UI_TIER_SIMPLE) {
+        ComposeResumeSimple(frame, info, state, seconds_left);
+        return;
+    }
+    Page(frame, 0, 0, frame->width, frame->height);
     SayFitted(frame, MARGIN, HEAD_Y, TEXT, info->heading != NULL ? info->heading : "Amberlith");
     DrawSecondBox(frame);
     SayFitted(frame, MARGIN, SECOND_Y, SKIPPED,
@@ -2847,9 +2933,15 @@ void UiComposeResume(const UiFrame *frame, const UiResumeInfo *info, UiResumeSta
 
 UiResumeState UiResumeTap(UiResumeState state, const UiTap *tap, uint32_t frame_width,
                           uint32_t frame_height) {
-    if (tap == NULL || state.decided || frame_width < UI_MIN_WIDTH ||
-        frame_height < UI_MIN_HEIGHT) {
+    if (tap == NULL || state.decided) {
         return state;
+    }
+    const UiTier tier = UiTierFor(frame_width, frame_height);
+    if (tier == UI_TIER_TOO_SMALL) {
+        return state;
+    }
+    if (tier == UI_TIER_SIMPLE) {
+        return ResumeTapSimple(state, tap, frame_width, frame_height);
     }
     const uint32_t row =
         TapRow(tap, frame_width, UiResumeRowTop(0), 2u * LINE, UI_RESUME_CHOICES);
@@ -2982,9 +3074,14 @@ void UiComposeProgress(const UiFrame *frame, const UiProgress *progress) {
         return;
     }
     g_look = &RUN;
-    if (frame->width < UI_MIN_WIDTH || frame->height < UI_MIN_HEIGHT) {
+    const UiTier tier = UiTierFor(frame->width, frame->height);
+    if (tier == UI_TIER_TOO_SMALL) {
         Page(frame, 0, 0, frame->width, frame->height);
         UiText(frame, 0, 0, 1, TEXT, "frame too small");
+        return;
+    }
+    if (tier == UI_TIER_SIMPLE) {
+        ComposeProgressSimple(frame, progress);
         return;
     }
     // The launcher's run screen: its colours, the title and the program at its right, the step
@@ -5039,4 +5136,963 @@ uint32_t UiMotionRows(uint32_t step, uint32_t frame_height) {
         return frame_height;
     }
     return (uint32_t)((uint64_t)frame_height * (step + 1u) / UI_MOTION_STEPS);
+}
+
+// ---- Simple tier (240x160 .. < 1280x720), Unified Bootsplash, and Launch Chooser -----------
+//
+// Zero heap allocations in Simple tier so low-RAM targets (GBA 240x160, NDS 256x192, MD 320x224,
+// PS1 320x240, 3DS 400x240, GC/PS2 640x480, Vita 960x544) share the exact YoRHa palette, prism
+// emblem, and navigation with HD targets.
+
+typedef struct {
+    uint32_t margin;
+    uint32_t head_h;
+    uint32_t body_top;
+    uint32_t foot_h;
+    uint32_t foot_y;
+    uint32_t row_h;
+} SimpleLayout;
+
+static SimpleLayout SimpleMetrics(uint32_t width, uint32_t height) {
+    SimpleLayout layout;
+    layout.margin = width >= 480u ? 12u : 4u;
+    layout.head_h = height >= 240u ? 22u : 18u;
+    layout.body_top = layout.head_h + 2u;
+    layout.foot_h = 18u;
+    layout.foot_y = height - layout.foot_h;
+    layout.row_h = height >= 360u ? 20u : 18u;
+    return layout;
+}
+
+static void SimpleSayFit(const UiFrame *frame, uint32_t x, uint32_t y, uint32_t max_x,
+                         const uint8_t colour[4], const char *text) {
+    if (text == NULL || max_x <= x) {
+        return;
+    }
+    char fitted[160];
+    Fit(fitted, sizeof(fitted), text, (max_x - x) / GLYPH);
+    Say(frame, x, y, colour, fitted);
+}
+
+static SimpleLayout SimpleDrawChrome(const UiFrame *frame, const char *title,
+                                     const char *right_tag, const char *foot_text,
+                                     const uint8_t foot_colour[4]) {
+    const SimpleLayout l = SimpleMetrics(frame->width, frame->height);
+    Page(frame, 0, 0, frame->width, frame->height);
+    // Header band in YoRHa ink with warm amber accent bar.
+    FillRect(frame, 0, 0, frame->width, l.head_h, TEXT);
+    FillRect(frame, l.margin, 2u, 3u, l.head_h > 4u ? l.head_h - 4u : 1u, SKIPPED);
+    const uint32_t ty = l.head_h > FONTVGA_HEIGHT ? (l.head_h - FONTVGA_HEIGHT) / 2u : 0u;
+    uint32_t title_max = frame->width - l.margin;
+    if (right_tag != NULL && right_tag[0] != '\0' && frame->width >= 320u) {
+        char tag[32];
+        Fit(tag, sizeof(tag), right_tag, (frame->width / 3u) / GLYPH);
+        const uint32_t tag_w = (uint32_t)strlen(tag) * GLYPH;
+        if (tag_w > 0u && frame->width > l.margin + tag_w + 8u) {
+            const uint32_t tag_x = frame->width - l.margin - tag_w;
+            Say(frame, tag_x, ty, BORDER, tag);
+            title_max = tag_x - 8u;
+        }
+    }
+    SimpleSayFit(frame, l.margin + 6u, ty, title_max, BACKGROUND, title);
+    // Footer band in YoRHa ink.
+    FillRect(frame, 0, l.foot_y, frame->width, l.foot_h, TEXT);
+    if (foot_text != NULL && foot_text[0] != '\0') {
+        const uint32_t fy = l.foot_y + (l.foot_h > FONTVGA_HEIGHT ? (l.foot_h - FONTVGA_HEIGHT) / 2u : 0u);
+        SimpleSayFit(frame, l.margin, fy, frame->width - l.margin, foot_colour, foot_text);
+    }
+    return l;
+}
+
+/// Shared geometric Amberlith prism emblem centred at (@p cx, @p cy) with half-radius @p radius.
+/// Drawn purely from scanline rectangles (zero assets, zero heap, scales from 240x160 to 4K).
+static void DrawAmberlithEmblem(const UiFrame *frame, uint32_t cx, uint32_t cy, uint32_t radius) {
+    if (radius < 4u) {
+        return;
+    }
+    for (int32_t dy = -(int32_t)radius; dy <= (int32_t)radius; ++dy) {
+        const uint32_t ady = (uint32_t)(dy < 0 ? -dy : dy);
+        const uint32_t span = radius - ady;
+        const int32_t py = (int32_t)cy + dy;
+        if (py < 0 || (uint32_t)py >= frame->height) {
+            continue;
+        }
+        const uint32_t y = (uint32_t)py;
+        const uint32_t x0 = cx > span ? cx - span : 0u;
+        const uint32_t x1 = cx + span < frame->width ? cx + span : frame->width - 1u;
+        if (x1 < x0) {
+            continue;
+        }
+        const uint32_t w = x1 - x0 + 1u;
+        // Outer YoRHa ink shell
+        FillRect(frame, x0, y, w, 1u, TEXT);
+        // Inner amber prism facet
+        const uint32_t border = radius >= 24u ? 3u : 2u;
+        if (span > border) {
+            const uint32_t ix0 = cx - (span - border);
+            const uint32_t iw = 2u * (span - border) + 1u;
+            FillRect(frame, ix0, y, iw, 1u, SKIPPED);
+            // Upper-left bright highlight facet
+            if (dy < 0 && span > border + 1u) {
+                const uint32_t hw = (span - border);
+                FillRect(frame, ix0, y, hw, 1u, BACKGROUND);
+            }
+            // Inner dark core diamond
+            const uint32_t core_r = radius / 3u;
+            if (ady <= core_r) {
+                const uint32_t cs = core_r - ady;
+                FillRect(frame, cx - cs, y, 2u * cs + 1u, 1u, TEXT);
+            }
+        }
+    }
+}
+
+void UiComposeSplash(const UiFrame *frame, const UiSplashInfo *info, uint32_t progress_permille) {
+    if (frame == NULL || frame->pixels == NULL) {
+        return;
+    }
+    g_look = &MENU;
+    const UiTier tier = UiTierFor(frame->width, frame->height);
+    if (tier == UI_TIER_TOO_SMALL) {
+        Page(frame, 0, 0, frame->width, frame->height);
+        UiText(frame, 0, 0, 1, TEXT, "frame too small");
+        return;
+    }
+    const uint32_t pct = progress_permille > 1000u ? 1000u : progress_permille;
+    const char *const version =
+        (info != NULL && info->version != NULL && info->version[0] != '\0') ? info->version : "";
+    const char *const target =
+        (info != NULL && info->target != NULL && info->target[0] != '\0') ? info->target : "";
+    const char *const subtitle = (info != NULL && info->subtitle != NULL) ? info->subtitle : NULL;
+
+    char sub[128];
+    if (subtitle != NULL && subtitle[0] != '\0') {
+        snprintf(sub, sizeof(sub), "%s", subtitle);
+    } else if (version[0] != '\0' && target[0] != '\0') {
+        snprintf(sub, sizeof(sub), "v%s  -  %s", version, target);
+    } else if (version[0] != '\0') {
+        snprintf(sub, sizeof(sub), "v%s", version);
+    } else if (target[0] != '\0') {
+        snprintf(sub, sizeof(sub), "%s", target);
+    } else {
+        snprintf(sub, sizeof(sub), "Hardware & Conformance Probe");
+    }
+
+    if (tier == UI_TIER_FULL) {
+        Backdrop(frame, 0, 0, frame->width, frame->height);
+        // Subtle top and bottom YoRHa accent rules
+        FillRect(frame, 0, 0, frame->width, 6u, TEXT);
+        FillRect(frame, 0, frame->height - UI_FOOT_BAND, frame->width, UI_FOOT_BAND, TEXT);
+        FillRect(frame, MARGIN - 12u, frame->height - UI_FOOT_BAND + 6u, 3u, UI_FOOT_BAND - 12u,
+                 SKIPPED);
+        const uint32_t cx = frame->width / 2u;
+        const uint32_t cy = frame->height / 2u - 110u;
+        DrawAmberlithEmblem(frame, cx, cy, 48u);
+        // Wordmark at 4x scale (9 * 32 = 288 px wide, 64 px tall)
+        static const char WORD[] = "AMBERLITH";
+        const uint32_t wscale = 4u;
+        const uint32_t ww = (uint32_t)(sizeof(WORD) - 1u) * CELL * wscale;
+        const uint32_t wy = cy + 68u;
+        UiText(frame, cx - ww / 2u, wy, wscale, TEXT, WORD);
+        // Accent underline
+        FillRect(frame, cx - ww / 2u, wy + FONTVGA_HEIGHT * wscale + 8u, ww, 3u, SKIPPED);
+        // Subtitle centred
+        const uint32_t sub_y = wy + FONTVGA_HEIGHT * wscale + 24u;
+        char fitted[128];
+        Fit(fitted, sizeof(fitted), sub, (frame->width - 2u * MARGIN) / GLYPH);
+        const uint32_t sub_w = (uint32_t)strlen(fitted) * GLYPH;
+        Say(frame, cx - sub_w / 2u, sub_y, DIM, fitted);
+        // Progress bar
+        const uint32_t bar_w = 420u;
+        const uint32_t bar_h = 10u;
+        const uint32_t bar_x = cx - bar_w / 2u;
+        const uint32_t bar_y = sub_y + 36u;
+        FillRect(frame, bar_x, bar_y, bar_w, bar_h, BORDER);
+        Outline(frame, bar_x, bar_y, bar_w, bar_h, TEXT);
+        const uint32_t fill = (uint32_t)((uint64_t)(bar_w - 2u) * pct / 1000u);
+        if (fill > 0u) {
+            FillRect(frame, bar_x + 1u, bar_y + 1u, fill, bar_h - 2u, SKIPPED);
+        }
+        // Footer hint
+        static const char HINT[] = "Press any button or tap to continue";
+        const uint32_t hw = (uint32_t)(sizeof(HINT) - 1u) * GLYPH;
+        Say(frame, cx - hw / 2u, frame->height - UI_FOOT_BAND + (UI_FOOT_BAND - FONTVGA_HEIGHT) / 2u,
+            BACKGROUND, HINT);
+        return;
+    }
+
+    // Simple tier (240x160 .. < 1280x720): zero heap, crisp vector emblem + wordmark.
+    Page(frame, 0, 0, frame->width, frame->height);
+    const uint32_t foot_h = 18u;
+    FillRect(frame, 0, 0, frame->width, 4u, TEXT);
+    FillRect(frame, 0, frame->height - foot_h, frame->width, foot_h, TEXT);
+    const uint32_t cx = frame->width / 2u;
+    const uint32_t radius = frame->height >= 360u ? 32u : frame->height >= 220u ? 20u : 13u;
+    const uint32_t wscale = frame->width >= 480u ? 3u : 2u;
+    const uint32_t word_h = FONTVGA_HEIGHT * wscale;
+    const uint32_t total_h = 2u * radius + 8u + word_h + 6u + FONTVGA_HEIGHT + 8u + 6u;
+    const uint32_t usable_h = frame->height - foot_h - 4u;
+    const uint32_t top = usable_h > total_h ? 4u + (usable_h - total_h) / 2u : 6u;
+    const uint32_t cy = top + radius;
+    DrawAmberlithEmblem(frame, cx, cy, radius);
+
+    static const char WORD[] = "AMBERLITH";
+    const uint32_t ww = (uint32_t)(sizeof(WORD) - 1u) * CELL * wscale;
+    const uint32_t wy = cy + radius + 6u;
+    UiText(frame, frame->width > ww ? (frame->width - ww) / 2u : 0u, wy, wscale, TEXT, WORD);
+
+    const uint32_t sub_y = wy + word_h + 4u;
+    char fitted[96];
+    const uint32_t max_cols = frame->width > 8u ? (frame->width - 8u) / GLYPH : 1u;
+    Fit(fitted, sizeof(fitted), sub, max_cols);
+    const uint32_t sub_w = (uint32_t)strlen(fitted) * GLYPH;
+    if (sub_y + FONTVGA_HEIGHT <= frame->height - foot_h) {
+        Say(frame, frame->width > sub_w ? (frame->width - sub_w) / 2u : 0u, sub_y, DIM, fitted);
+    }
+
+    const uint32_t bar_y = sub_y + FONTVGA_HEIGHT + 6u;
+    const uint32_t bar_w = frame->width * 3u / 5u;
+    if (bar_y + 6u <= frame->height - foot_h && bar_w >= 8u) {
+        const uint32_t bar_x = (frame->width - bar_w) / 2u;
+        FillRect(frame, bar_x, bar_y, bar_w, 6u, BORDER);
+        Outline(frame, bar_x, bar_y, bar_w, 6u, TEXT);
+        const uint32_t fill = (uint32_t)((uint64_t)(bar_w - 2u) * pct / 1000u);
+        if (fill > 0u) {
+            FillRect(frame, bar_x + 1u, bar_y + 1u, fill, 4u, SKIPPED);
+        }
+    }
+
+    const char *const hint = frame->width >= 320u ? "Press any button or tap to skip" : "Any key to skip";
+    char hfit[64];
+    Fit(hfit, sizeof(hfit), hint, max_cols);
+    const uint32_t hw = (uint32_t)strlen(hfit) * GLYPH;
+    Say(frame, frame->width > hw ? (frame->width - hw) / 2u : 0u,
+        frame->height - foot_h + (foot_h - FONTVGA_HEIGHT) / 2u, BACKGROUND, hfit);
+}
+
+// ---- Primary Launch Chooser (Measure Costs / Benchmarks & Tests / Both / Configure) --------
+
+static uint32_t LauncherChoiceCount(const UiLaunchInfo *info) {
+    return (info != NULL && info->allow_configure) ? (uint32_t)UI_LAUNCH_CHOICES
+                                                   : (uint32_t)UI_LAUNCH_CONFIGURE;
+}
+
+UiLaunchState UiLauncherOpen(const RunMode *from_file, const UiLaunchInfo *info) {
+    (void)info;
+    UiLaunchState state;
+    memset(&state, 0, sizeof(state));
+    if (from_file != NULL && from_file->cost_only) {
+        state.cursor = UI_LAUNCH_COSTS;
+    } else if (from_file != NULL && from_file->cost_both) {
+        state.cursor = UI_LAUNCH_BOTH;
+    } else {
+        state.cursor = UI_LAUNCH_BENCHMARKS;
+    }
+    state.chosen = state.cursor;
+    state.changed = true;
+    return state;
+}
+
+UiLaunchState UiLauncherStep(UiLaunchState state, uint32_t pressed, uint32_t frame_index,
+                             const UiLaunchInfo *info) {
+    if (frame_index < UI_SETTLING_FRAMES || state.decided) {
+        return state;
+    }
+    const uint32_t count = LauncherChoiceCount(info);
+    const uint32_t moves =
+        pressed & (UI_LAUNCHER_UP | UI_LAUNCHER_DOWN | UI_LAUNCHER_LEFT | UI_LAUNCHER_RIGHT);
+    if ((pressed & UI_LAUNCHER_BEGIN) != 0u) {
+        state.decided = true;
+        state.chosen = state.cursor;
+        state.changed = true;
+        return state;
+    }
+    if ((pressed & UI_LAUNCHER_SELECT) != 0u) {
+        if (moves == 0u) {
+            state.decided = true;
+            state.chosen = state.cursor;
+            state.changed = true;
+        }
+        return state;
+    }
+    if (moves == UI_LAUNCHER_LEFT || moves == UI_LAUNCHER_RIGHT) {
+        if (state.cursor == UI_LAUNCH_COSTS) {
+            state.cursor = UI_LAUNCH_BENCHMARKS;
+        } else if (state.cursor == UI_LAUNCH_BENCHMARKS) {
+            state.cursor = UI_LAUNCH_COSTS;
+        } else {
+            state.cursor = moves == UI_LAUNCHER_LEFT ? UI_LAUNCH_COSTS : UI_LAUNCH_BENCHMARKS;
+        }
+        state.changed = true;
+    } else if (moves == UI_LAUNCHER_UP) {
+        state.cursor = (UiLaunchChoice)Around((uint32_t)state.cursor, -1, count);
+        state.changed = true;
+    } else if (moves == UI_LAUNCHER_DOWN) {
+        state.cursor = (UiLaunchChoice)Around((uint32_t)state.cursor, 1, count);
+        state.changed = true;
+    }
+    return state;
+}
+
+UiRect UiLauncherCardRect(uint32_t frame_width, uint32_t frame_height, UiLaunchChoice choice,
+                          const UiLaunchInfo *info) {
+    const UiRect none = { 0, 0, 0, 0 };
+    const uint32_t count = LauncherChoiceCount(info);
+    if ((uint32_t)choice >= count) {
+        return none;
+    }
+    const UiTier tier = UiTierFor(frame_width, frame_height);
+    if (tier == UI_TIER_TOO_SMALL) {
+        return none;
+    }
+    if (tier == UI_TIER_FULL) {
+        const uint32_t full_w = frame_width - 2u * EDGE;
+        const uint32_t gap = 28u;
+        const uint32_t card_w = (full_w - gap) / 2u;
+        const uint32_t top = UI_BODY_TOP + 22u;
+        const uint32_t card_h = 330u;
+        if (choice == UI_LAUNCH_COSTS) {
+            const UiRect r = { EDGE, top, card_w, card_h };
+            return r;
+        }
+        if (choice == UI_LAUNCH_BENCHMARKS) {
+            const UiRect r = { EDGE + card_w + gap, top, card_w, card_h };
+            return r;
+        }
+        if (choice == UI_LAUNCH_BOTH) {
+            const UiRect r = { EDGE, top + card_h + 20u, full_w, 88u };
+            return r;
+        }
+        const UiRect r = { EDGE, top + card_h + 124u, full_w, 54u };
+        return r;
+    }
+
+    // Simple tier
+    const SimpleLayout l = SimpleMetrics(frame_width, frame_height);
+    const uint32_t full_w = frame_width - 2u * l.margin;
+    const uint32_t body_y = l.body_top + 2u;
+    const uint32_t body_h = l.foot_y > body_y + 2u ? l.foot_y - body_y - 2u : 0u;
+    if (body_h < 60u) {
+        return none;
+    }
+    const bool side_by_side = frame_width >= 320u && frame_height >= 210u;
+    if (side_by_side) {
+        const uint32_t gap = frame_width >= 480u ? 10u : 6u;
+        const uint32_t card_w = (full_w - gap) / 2u;
+        const uint32_t top_h = count == 4u ? (body_h * 48u / 100u) : (body_h * 60u / 100u);
+        if (choice == UI_LAUNCH_COSTS) {
+            const UiRect r = { l.margin, body_y, card_w, top_h };
+            return r;
+        }
+        if (choice == UI_LAUNCH_BENCHMARKS) {
+            const UiRect r = { l.margin + card_w + gap, body_y, card_w, top_h };
+            return r;
+        }
+        const uint32_t both_y = body_y + top_h + 4u;
+        const uint32_t rem = l.foot_y > both_y + 2u ? l.foot_y - both_y - 2u : 0u;
+        if (count == 3u) {
+            const UiRect r = { l.margin, both_y, full_w, rem };
+            return r;
+        }
+        const uint32_t both_h = rem > 4u ? (rem - 4u) / 2u : rem;
+        if (choice == UI_LAUNCH_BOTH) {
+            const UiRect r = { l.margin, both_y, full_w, both_h };
+            return r;
+        }
+        const uint32_t cfg_y = both_y + both_h + 4u;
+        const UiRect r = { l.margin, cfg_y, full_w,
+                           l.foot_y > cfg_y + 2u ? l.foot_y - cfg_y - 2u : 0u };
+        return r;
+    }
+
+    // Ultra-compact Simple tier (240x160 GBA, 256x192 NDS): clean stacked cards.
+    const uint32_t gap = 3u;
+    const uint32_t card_h = (body_h - (count - 1u) * gap) / count;
+    const uint32_t y = body_y + (uint32_t)choice * (card_h + gap);
+    const UiRect r = { l.margin, y, full_w, card_h };
+    return r;
+}
+
+UiLaunchState UiLauncherTap(UiLaunchState state, const UiTap *tap, uint32_t frame_width,
+                            uint32_t frame_height, const UiLaunchInfo *info) {
+    if (tap == NULL || state.decided || UiTierFor(frame_width, frame_height) == UI_TIER_TOO_SMALL) {
+        return state;
+    }
+    const uint32_t count = LauncherChoiceCount(info);
+    for (uint32_t i = 0; i < count; ++i) {
+        const UiRect rect =
+            UiLauncherCardRect(frame_width, frame_height, (UiLaunchChoice)i, info);
+        if (Inside(rect, tap->x0, tap->y0) && Inside(rect, tap->x1, tap->y1)) {
+            if (state.cursor == (UiLaunchChoice)i) {
+                return UiLauncherStep(state, UI_LAUNCHER_SELECT, UI_SETTLING_FRAMES, info);
+            }
+            state.cursor = (UiLaunchChoice)i;
+            state.changed = true;
+            return state;
+        }
+    }
+    return state;
+}
+
+RunMode UiLauncherApplyMode(UiLaunchChoice choice, RunMode from_file) {
+    RunMode mode = from_file;
+    if (choice == UI_LAUNCH_COSTS) {
+        mode.cost_only = true;
+        mode.cost_both = false;
+        mode.chosen_on_screen = true;
+    } else if (choice == UI_LAUNCH_BOTH) {
+        mode.cost_only = false;
+        mode.cost_both = true;
+        mode.chosen_on_screen = true;
+    } else if (choice == UI_LAUNCH_BENCHMARKS) {
+        mode.cost_only = false;
+        mode.cost_both = false;
+    }
+    return mode;
+}
+
+static void DrawLauncherCardFull(const UiFrame *frame, UiRect rect, bool focused,
+                                 const char *title, const char *badge, const char *desc,
+                                 const char *detail) {
+    const uint8_t *const bg = focused ? TEXT : BACKGROUND;
+    const uint8_t *const fg = focused ? BACKGROUND : TEXT;
+    const uint8_t *const sub = focused ? BORDER : DIM;
+    FillRect(frame, rect.x, rect.y, rect.width, rect.height, bg);
+    Outline(frame, rect.x, rect.y, rect.width, rect.height, focused ? SKIPPED : TEXT);
+    FillRect(frame, rect.x + 2u, rect.y + 2u, 6u, rect.height - 4u, focused ? SKIPPED : TEXT);
+    const uint32_t tx = rect.x + 22u;
+    const uint32_t max_w = rect.width > 36u ? rect.width - 36u : 8u;
+    const bool tall = rect.height >= 200u;
+    if (tall) {
+        // Large primary card
+        UiText(frame, tx, rect.y + 24u, 2u, fg, title);
+        if (badge != NULL && badge[0] != '\0') {
+            const uint32_t bw = (uint32_t)strlen(badge) * GLYPH + 12u;
+            FillRect(frame, tx, rect.y + 68u, bw, 22u, focused ? SKIPPED : TEXT);
+            Say(frame, tx + 6u, rect.y + 71u, focused ? TEXT : BACKGROUND, badge);
+        }
+        const uint32_t cols = max_w / GLYPH;
+        uint32_t y = rect.y + 110u;
+        y += TextWrapped(frame, tx, y, 1u, PAGE_LINE, fg, desc, cols, 4u) * PAGE_LINE + 12u;
+        if (detail != NULL) {
+            TextWrapped(frame, tx, y, 1u, LINE, sub, detail, cols, 4u);
+        }
+    } else {
+        // Wide horizontal strip card (Both / Configure)
+        const uint32_t ty = rect.y + (rect.height >= 72u ? 14u : (rect.height - FONTVGA_HEIGHT) / 2u);
+        BigFit(frame, tx, ty, rect.x + rect.width - 14u, fg, title);
+        if (rect.height >= 72u && desc != NULL) {
+            TextWrapped(frame, tx, ty + CH + 6u, 1u, LINE, sub, desc, max_w / GLYPH, 2u);
+        }
+    }
+}
+
+static void DrawLauncherCardSimple(const UiFrame *frame, UiRect rect, bool focused,
+                                   const char *title, const char *desc) {
+    if (rect.width < 16u || rect.height < 16u) {
+        return;
+    }
+    const uint8_t *const bg = focused ? TEXT : BACKGROUND;
+    const uint8_t *const fg = focused ? BACKGROUND : TEXT;
+    const uint8_t *const sub = focused ? BORDER : DIM;
+    FillRect(frame, rect.x, rect.y, rect.width, rect.height, bg);
+    Outline(frame, rect.x, rect.y, rect.width, rect.height, focused ? SKIPPED : TEXT);
+    FillRect(frame, rect.x + 1u, rect.y + 1u, 3u, rect.height - 2u, focused ? SKIPPED : TEXT);
+    const uint32_t tx = rect.x + 7u;
+    const uint32_t max_x = rect.x + rect.width - 3u;
+    const bool multi = rect.height >= 36u && desc != NULL && desc[0] != '\0';
+    const uint32_t ty = multi ? rect.y + 4u : rect.y + (rect.height - FONTVGA_HEIGHT) / 2u;
+    SimpleSayFit(frame, tx, ty, max_x, fg, title);
+    if (multi && max_x > tx) {
+        const uint32_t cols = (max_x - tx) / GLYPH;
+        const uint32_t max_lines = (rect.height - 24u) / FONTVGA_HEIGHT;
+        if (max_lines > 0u) {
+            TextWrapped(frame, tx, ty + FONTVGA_HEIGHT + 2u, 1u, FONTVGA_HEIGHT, sub, desc, cols,
+                        max_lines);
+        }
+    }
+}
+
+void UiComposeLauncher(const UiFrame *frame, const UiLaunchInfo *info, UiLaunchState state,
+                       uint32_t seconds_left) {
+    if (frame == NULL || frame->pixels == NULL || info == NULL) {
+        return;
+    }
+    g_look = &MENU;
+    const UiTier tier = UiTierFor(frame->width, frame->height);
+    if (tier == UI_TIER_TOO_SMALL) {
+        Page(frame, 0, 0, frame->width, frame->height);
+        UiText(frame, 0, 0, 1, TEXT, "frame too small");
+        return;
+    }
+    const char *const cost_badge =
+        info->has_cost_steps ? "CLEAN-ROOM ISOLATED" : "CLEAN-ROOM MODE";
+    const char *const cost_detail =
+        info->has_cost_steps
+            ? "Skips selfcheck, support, reference, audio & demos. Display stays quiet until "
+              "cost_profile.json and xspe-cost-*.lisp are flushed."
+            : "Runs hardware cost probes cleanly when available on this target; skips non-cost "
+              "suites during measurement.";
+    if (tier == UI_TIER_FULL) {
+        Head(frame, UI_TABS, "AMBERLITH  /  LAUNCH", info->heading);
+        DrawLauncherCardFull(frame,
+                             UiLauncherCardRect(frame->width, frame->height, UI_LAUNCH_COSTS, info),
+                             state.cursor == UI_LAUNCH_COSTS, "MEASURE COSTS", cost_badge,
+                             "Hardware Cost Probes - clean-room isolated calibration for xspe.",
+                             cost_detail);
+        DrawLauncherCardFull(
+            frame, UiLauncherCardRect(frame->width, frame->height, UI_LAUNCH_BENCHMARKS, info),
+            state.cursor == UI_LAUNCH_BENCHMARKS, "BENCHMARKS & TESTS", "CONFORMANCE + TIMING",
+            "Run the judge, conformance suites, timing passes, and interactive results.",
+            "Verifies hardware behaviour against console references and records report.jsonl.");
+        DrawLauncherCardFull(
+            frame, UiLauncherCardRect(frame->width, frame->height, UI_LAUNCH_BOTH, info),
+            state.cursor == UI_LAUNCH_BOTH, "BOTH  -  COSTS FIRST, THEN BENCHMARKS & TESTS",
+            NULL,
+            "Runs clean-room hardware cost probes first while cold and unpolluted, flushes "
+            "output, then runs conformance & benchmarks.",
+            NULL);
+        if (info->allow_configure) {
+            DrawLauncherCardFull(
+                frame,
+                UiLauncherCardRect(frame->width, frame->height, UI_LAUNCH_CONFIGURE, info),
+                state.cursor == UI_LAUNCH_CONFIGURE,
+                "CONFIGURE SUITES & OPTIONS  (Families / Browser / Crash List)", NULL, NULL, NULL);
+        }
+        char tip[160];
+        const uint8_t *colour = TEXT;
+        if (info->padless) {
+            snprintf(tip, sizeof(tip), "No pad: launching automatically in %u s",
+                     (unsigned)seconds_left);
+            colour = SKIPPED;
+        } else if (seconds_left > 0u) {
+            snprintf(tip, sizeof(tip),
+                     "Launching default in %u s; press any button or tap a card to choose",
+                     (unsigned)seconds_left);
+            colour = SKIPPED;
+        } else {
+            snprintf(tip, sizeof(tip),
+                     "Choose Measure Costs, Benchmarks & Tests, or Both; press A or tap twice");
+        }
+        static const UiKey KEYS[4] = {
+            { "D-Pad", "move", 0 },
+            { "A", "choose", 0 },
+            { "Plus", "start", 0 },
+            { "Tap", "select", 0 },
+        };
+        Foot(frame, tip, colour, info->padless ? NULL : KEYS, info->padless ? 0u : 4u);
+        return;
+    }
+
+    // Simple tier (240x160 .. < 1280x720)
+    char foot[64];
+    if (seconds_left > 0u) {
+        snprintf(foot, sizeof(foot), "Auto in %us  A:OK  D-Pad", (unsigned)seconds_left);
+    } else {
+        snprintf(foot, sizeof(foot), "D-Pad:Move  A:Choose");
+    }
+    SimpleDrawChrome(frame, "AMBERLITH", info->target, foot,
+                     seconds_left > 0u ? SKIPPED : BACKGROUND);
+    DrawLauncherCardSimple(
+        frame, UiLauncherCardRect(frame->width, frame->height, UI_LAUNCH_COSTS, info),
+        state.cursor == UI_LAUNCH_COSTS, "1. MEASURE COSTS",
+        "Clean-room cost probes (quiet screen)");
+    DrawLauncherCardSimple(
+        frame, UiLauncherCardRect(frame->width, frame->height, UI_LAUNCH_BENCHMARKS, info),
+        state.cursor == UI_LAUNCH_BENCHMARKS, "2. BENCHMARKS & TESTS",
+        "Judge, conformance & benchmarks");
+    DrawLauncherCardSimple(
+        frame, UiLauncherCardRect(frame->width, frame->height, UI_LAUNCH_BOTH, info),
+        state.cursor == UI_LAUNCH_BOTH, "3. BOTH (COSTS FIRST)",
+        "Cold cost probes, then benchmarks");
+    if (info->allow_configure) {
+        DrawLauncherCardSimple(
+            frame, UiLauncherCardRect(frame->width, frame->height, UI_LAUNCH_CONFIGURE, info),
+            state.cursor == UI_LAUNCH_CONFIGURE, "4. CONFIGURE SUITES", NULL);
+    }
+}
+
+void UiComposeCostQuiet(const UiFrame *frame, const char *heading, const char *target) {
+    if (frame == NULL || frame->pixels == NULL) {
+        return;
+    }
+    g_look = &RUN;
+    const UiTier tier = UiTierFor(frame->width, frame->height);
+    if (tier == UI_TIER_TOO_SMALL) {
+        Page(frame, 0, 0, frame->width, frame->height);
+        UiText(frame, 0, 0, 1, TEXT, "frame too small");
+        return;
+    }
+    if (tier == UI_TIER_FULL) {
+        Head(frame, UI_TABS, "AMBERLITH  /  COST PROBE", heading);
+        const uint32_t bw = 760u;
+        const uint32_t bh = 180u;
+        const uint32_t bx = (frame->width - bw) / 2u;
+        const uint32_t by = (frame->height - bh) / 2u;
+        FillRect(frame, bx, by, bw, bh, BACKGROUND);
+        Outline(frame, bx, by, bw, bh, SKIPPED);
+        FillRect(frame, bx + 2u, by + 2u, 6u, bh - 4u, SKIPPED);
+        UiText(frame, bx + 24u, by + 28u, 2u, TEXT, "CLEAN-ROOM COST PROBE");
+        SayFitted(frame, bx + 24u, by + 78u, SKIPPED,
+                  "Measuring hardware costs with display quiesced...");
+        SayFitted(frame, bx + 24u, by + 108u, DIM,
+                  "No redraws or background loops run during measurement.");
+        SayFitted(frame, bx + 24u, by + 134u, DIM,
+                  "Results appear automatically once cost_profile.json is flushed.");
+        Foot(frame, "Clean-room measurement in progress", SKIPPED, NULL, 0u);
+        return;
+    }
+    SimpleDrawChrome(frame, "AMBERLITH / COST", target, "Display quiet until done", SKIPPED);
+    const SimpleLayout l = SimpleMetrics(frame->width, frame->height);
+    const uint32_t mx = l.margin;
+    const uint32_t max_x = frame->width - mx;
+    uint32_t y = l.body_top + 12u;
+    SimpleSayFit(frame, mx, y, max_x, TEXT, "CLEAN-ROOM COST PROBE");
+    y += 22u;
+    SimpleSayFit(frame, mx, y, max_x, SKIPPED, "Measuring hardware costs...");
+    y += 20u;
+    if (y + FONTVGA_HEIGHT <= l.foot_y) {
+        SimpleSayFit(frame, mx, y, max_x, DIM, "Screen quiet until finished.");
+    }
+}
+
+// ---- Simple Tier Composers & Touch for Results, Start, Resume, Progress, Countdown ---------
+
+static uint32_t SimpleListRows(const SimpleLayout *l, uint32_t top) {
+    return l->foot_y > top + l->row_h ? (l->foot_y - top) / l->row_h : 1u;
+}
+
+static void ComposeResultsSimple(const UiFrame *frame, const UiRun *run, UiState state) {
+    char header[64];
+    if (run == NULL || run->group_count == 0u) {
+        SimpleDrawChrome(frame, "RESULTS", NULL, "No cases kept  -:Quit", BACKGROUND);
+        const SimpleLayout l = SimpleMetrics(frame->width, frame->height);
+        SimpleSayFit(frame, l.margin, l.body_top + 8u, frame->width - l.margin, DIM,
+                     "No cases kept for display.");
+        return;
+    }
+    if (state.group >= run->group_count) {
+        state.group = run->group_count - 1u;
+    }
+    if (state.index >= run->groups[state.group].count) {
+        state.index = run->groups[state.group].count - 1u;
+    }
+
+    if (state.level == UI_LEVEL_OVERVIEW) {
+        snprintf(header, sizeof(header), "RESULTS  P:%u F:%u S:%u", (unsigned)run->passed,
+                 (unsigned)run->failed, (unsigned)run->skipped);
+        const SimpleLayout l =
+            SimpleDrawChrome(frame, header, NULL,
+                             state.padless ? "Results" : "A:Open  -:Quit", BACKGROUND);
+        const uint32_t rows = SimpleListRows(&l, l.body_top);
+        const uint32_t first = UiListFirst(state.group, run->group_count, rows);
+        for (uint32_t r = 0; r < rows && first + r < run->group_count; ++r) {
+            const uint32_t g = first + r;
+            const UiGroup *const grp = &run->groups[g];
+            const uint32_t y = l.body_top + r * l.row_h;
+            const bool sel = g == state.group;
+            if (sel) {
+                FillRect(frame, l.margin, y, frame->width - 2u * l.margin, l.row_h - 1u, TEXT);
+            }
+            const uint8_t *const col = sel             ? BACKGROUND
+                                       : grp->failed > 0u ? FAILED
+                                       : grp->crashed > 0u ? CRASHED
+                                       : grp->passed > 0u ? PASSED
+                                                          : DIM;
+            char line[96];
+            snprintf(line, sizeof(line), "%c %s (%u/%u)",
+                     grp->failed > 0u ? '!' : grp->passed > 0u ? '+' : '-',
+                     grp->suite, (unsigned)grp->passed, (unsigned)grp->count);
+            SimpleSayFit(frame, l.margin + 2u, y + 1u, frame->width - l.margin - 2u, col, line);
+        }
+        return;
+    }
+
+    const UiGroup *const grp = &run->groups[state.group];
+    if (state.level == UI_LEVEL_GROUP) {
+        snprintf(header, sizeof(header), "%s (%u/%u)", grp->suite, (unsigned)grp->passed,
+                 (unsigned)grp->count);
+        const SimpleLayout l =
+            SimpleDrawChrome(frame, header, NULL,
+                             state.padless ? "Group" : "A:Case  B:Back", BACKGROUND);
+        const uint32_t rows = SimpleListRows(&l, l.body_top);
+        const uint32_t first = UiListFirst(state.index, grp->count, rows);
+        for (uint32_t r = 0; r < rows && first + r < grp->count; ++r) {
+            const ReportRecord *const rec = UiCaseAt(run, state.group, first + r);
+            const uint32_t y = l.body_top + r * l.row_h;
+            const bool sel = first + r == state.index;
+            if (sel) {
+                FillRect(frame, l.margin, y, frame->width - 2u * l.margin, l.row_h - 1u, TEXT);
+            }
+            const uint8_t *const col = sel                        ? BACKGROUND
+                                       : rec->result == REPORT_FAIL ? FAILED
+                                       : rec->result == REPORT_PASS ? PASSED
+                                       : rec->result == REPORT_SKIP ? SKIPPED
+                                                                    : CRASHED;
+            const char tag = rec->result == REPORT_PASS   ? 'P'
+                             : rec->result == REPORT_FAIL ? 'F'
+                             : rec->result == REPORT_SKIP ? 'S'
+                                                          : 'C';
+            char line[REPORT_KEPT_NAME + 8u];
+            snprintf(line, sizeof(line), "[%c] %s", tag, rec->name);
+            SimpleSayFit(frame, l.margin + 2u, y + 1u, frame->width - l.margin - 2u, col, line);
+        }
+        return;
+    }
+
+    // UI_LEVEL_CASE
+    const ReportRecord *const rec = UiCaseAt(run, state.group, state.index);
+    const char *const res = rec->result == REPORT_PASS   ? "PASS"
+                            : rec->result == REPORT_FAIL ? "FAIL"
+                            : rec->result == REPORT_SKIP ? "SKIP"
+                                                         : "CRASH";
+    snprintf(header, sizeof(header), "%s: %s", grp->suite, res);
+    const SimpleLayout l =
+        SimpleDrawChrome(frame, header, NULL,
+                         state.padless ? "Case" : "L/R:Prev/Next  B:Back", BACKGROUND);
+    uint32_t y = l.body_top + 2u;
+    const uint32_t cols = (frame->width - 2u * l.margin) / GLYPH;
+    y += TextWrapped(frame, l.margin, y, 1u, FONTVGA_HEIGHT, TEXT, rec->name, cols, 2u) *
+             FONTVGA_HEIGHT +
+         4u;
+    const uint8_t *const rcol = rec->result == REPORT_FAIL   ? FAILED
+                                : rec->result == REPORT_PASS ? PASSED
+                                : rec->result == REPORT_SKIP ? SKIPPED
+                                                             : CRASHED;
+    char meta[64];
+    snprintf(meta, sizeof(meta), "Result: %s  Tier: %s", res, rec->tier);
+    if (y + FONTVGA_HEIGHT <= l.foot_y) {
+        SimpleSayFit(frame, l.margin, y, frame->width - l.margin, rcol, meta);
+        y += FONTVGA_HEIGHT + 4u;
+    }
+    if (rec->detail[0] != '\0' && y + FONTVGA_HEIGHT <= l.foot_y) {
+        const uint32_t lines = (l.foot_y - y) / FONTVGA_HEIGHT;
+        TextWrapped(frame, l.margin, y, 1u, FONTVGA_HEIGHT, DIM, rec->detail, cols, lines);
+    }
+}
+
+static UiState TapStepSimple(UiState state, const UiTap *tap, const UiRun *run,
+                             uint32_t frame_width, uint32_t frame_height) {
+    const SimpleLayout l = SimpleMetrics(frame_width, frame_height);
+    // Tap on footer goes back / quits
+    if (tap->y0 >= l.foot_y && tap->y1 >= l.foot_y) {
+        return UiStep(state, state.level == UI_LEVEL_OVERVIEW ? UI_INPUT_QUIT : UI_INPUT_BACK, run);
+    }
+    if (run == NULL || run->group_count == 0u || state.level == UI_LEVEL_CASE) {
+        return state;
+    }
+    UiState next = state;
+    if (next.group >= run->group_count) {
+        next.group = run->group_count - 1u;
+    }
+    if (tap->y0 < l.body_top || tap->y1 < l.body_top || tap->y0 >= l.foot_y ||
+        tap->y1 >= l.foot_y) {
+        return state;
+    }
+    const uint32_t r0 = (tap->y0 - l.body_top) / l.row_h;
+    const uint32_t r1 = (tap->y1 - l.body_top) / l.row_h;
+    if (r0 != r1) {
+        return state;
+    }
+    const uint32_t rows = SimpleListRows(&l, l.body_top);
+    if (next.level == UI_LEVEL_OVERVIEW) {
+        const uint32_t first = UiListFirst(next.group, run->group_count, rows);
+        if (first + r0 >= run->group_count) {
+            return state;
+        }
+        if (first + r0 == next.group) {
+            return UiStep(next, UI_INPUT_OPEN, run);
+        }
+        next.group = first + r0;
+        next.changed = true;
+        return next;
+    }
+    const uint32_t cases = run->groups[next.group].count;
+    if (next.index >= cases) {
+        next.index = cases - 1u;
+    }
+    const uint32_t first = UiListFirst(next.index, cases, rows);
+    if (first + r0 >= cases) {
+        return state;
+    }
+    if (first + r0 == next.index) {
+        return UiStep(next, UI_INPUT_OPEN, run);
+    }
+    next.index = first + r0;
+    next.changed = true;
+    return next;
+}
+
+static void ComposeCountdownSimple(const UiFrame *frame, uint32_t seconds_left, bool padless) {
+    g_look = &MENU;
+    const SimpleLayout l = SimpleMetrics(frame->width, frame->height);
+    FillRect(frame, 0, l.foot_y, frame->width, l.foot_h, TEXT);
+    char line[64];
+    snprintf(line, sizeof(line), padless ? "Closes in %u s" : "Auto-close %u s (press to keep)",
+             (unsigned)seconds_left);
+    SimpleSayFit(frame, l.margin, l.foot_y + 1u, frame->width - l.margin, SKIPPED, line);
+}
+
+static void ComposeStartSimple(const UiFrame *frame, const UiStartInfo *info, UiStartState state,
+                               uint32_t seconds_left) {
+    char foot[64];
+    if (seconds_left > 0u) {
+        snprintf(foot, sizeof(foot), "Starts in %us  A:Toggle +:Run", (unsigned)seconds_left);
+    } else {
+        snprintf(foot, sizeof(foot), "A:Toggle  +:Begin Run");
+    }
+    const SimpleLayout l = SimpleDrawChrome(frame, "AMBERLITH / CONFIG", NULL, foot,
+                                            seconds_left > 0u ? SKIPPED : BACKGROUND);
+    const uint32_t rows = SimpleListRows(&l, l.body_top);
+    const uint32_t first = UiListFirst(state.cursor, UI_START_ROWS, rows);
+    for (uint32_t r = 0; r < rows && first + r < UI_START_ROWS; ++r) {
+        const uint32_t row = first + r;
+        const uint32_t y = l.body_top + r * l.row_h;
+        const bool sel = row == state.cursor;
+        const bool avail = RowAvailable(info, row);
+        const bool on = RowOn(&state, row);
+        if (sel) {
+            FillRect(frame, l.margin, y, frame->width - 2u * l.margin, l.row_h - 1u, TEXT);
+        }
+        const uint8_t *const col = sel ? BACKGROUND : (avail ? TEXT : DIM);
+        char line[96];
+        if (row == UI_START_ROW_BEGIN) {
+            snprintf(line, sizeof(line), "> %s", START_ROWS[row].name);
+        } else {
+            snprintf(line, sizeof(line), "[%c] %s", !avail ? '-' : (on ? 'x' : ' '),
+                     START_ROWS[row].name);
+        }
+        SimpleSayFit(frame, l.margin + 2u, y + 1u, frame->width - l.margin - 2u, col, line);
+    }
+}
+
+static UiStartState StartTapSimple(UiStartState state, const UiTap *tap, uint32_t frame_width,
+                                   uint32_t frame_height, const UiStartInfo *info) {
+    const SimpleLayout l = SimpleMetrics(frame_width, frame_height);
+    if (tap->y0 >= l.foot_y && tap->y1 >= l.foot_y) {
+        return UiStartStep(state, UI_START_BEGIN, UI_SETTLING_FRAMES, info);
+    }
+    if (tap->y0 < l.body_top || tap->y1 < l.body_top || tap->y0 >= l.foot_y ||
+        tap->y1 >= l.foot_y) {
+        return state;
+    }
+    const uint32_t r0 = (tap->y0 - l.body_top) / l.row_h;
+    const uint32_t r1 = (tap->y1 - l.body_top) / l.row_h;
+    if (r0 != r1) {
+        return state;
+    }
+    const uint32_t rows = SimpleListRows(&l, l.body_top);
+    const uint32_t first = UiListFirst(state.cursor, UI_START_ROWS, rows);
+    if (first + r0 >= UI_START_ROWS) {
+        return state;
+    }
+    if (first + r0 == state.cursor) {
+        return UiStartStep(state, UI_START_SELECT, UI_SETTLING_FRAMES, info);
+    }
+    state.cursor = first + r0;
+    state.changed = true;
+    return state;
+}
+
+static void ComposeResumeSimple(const UiFrame *frame, const UiResumeInfo *info, UiResumeState state,
+                                uint32_t seconds_left) {
+    char foot[64];
+    if (seconds_left > 0u) {
+        snprintf(foot, sizeof(foot), "Resumes in %us  A:Confirm", (unsigned)seconds_left);
+    } else {
+        snprintf(foot, sizeof(foot), "Up/Down:Choose  A:Confirm");
+    }
+    const SimpleLayout l = SimpleDrawChrome(frame, "AMBERLITH / RESUME", NULL, foot,
+                                            seconds_left > 0u ? SKIPPED : BACKGROUND);
+    const uint32_t cols = (frame->width - 2u * l.margin) / GLYPH;
+    uint32_t y = l.body_top + 2u;
+    const char *const where =
+        (info->where != NULL && info->where[0] != '\0') ? info->where : "Previous run stopped.";
+    y += TextWrapped(frame, l.margin, y, 1u, FONTVGA_HEIGHT, TEXT, where, cols, 2u) *
+             FONTVGA_HEIGHT +
+         4u;
+    char counts[64];
+    snprintf(counts, sizeof(counts), "Step %u/%u  P:%u F:%u", (unsigned)info->steps_done,
+             (unsigned)info->steps, (unsigned)info->passed, (unsigned)info->failed);
+    if (y + FONTVGA_HEIGHT < l.foot_y) {
+        SimpleSayFit(frame, l.margin, y, frame->width - l.margin, DIM, counts);
+    }
+    static const char *const LABELS[UI_RESUME_CHOICES] = { "Go on from stop", "Start over" };
+    const uint32_t box_h = 22u;
+    const uint32_t base_y = l.foot_y > 2u * (box_h + 4u) + 4u ? l.foot_y - 2u * (box_h + 4u) - 2u
+                                                              : l.body_top + 36u;
+    for (uint32_t row = 0; row < UI_RESUME_CHOICES; ++row) {
+        const uint32_t ry = base_y + row * (box_h + 4u);
+        const bool sel = state.cursor == row;
+        FillRect(frame, l.margin, ry, frame->width - 2u * l.margin, box_h,
+                 sel ? TEXT : BACKGROUND);
+        Outline(frame, l.margin, ry, frame->width - 2u * l.margin, box_h, TEXT);
+        SimpleSayFit(frame, l.margin + 6u, ry + 3u, frame->width - l.margin - 4u,
+                     sel ? BACKGROUND : TEXT, LABELS[row]);
+    }
+}
+
+static UiResumeState ResumeTapSimple(UiResumeState state, const UiTap *tap, uint32_t frame_width,
+                                     uint32_t frame_height) {
+    const SimpleLayout l = SimpleMetrics(frame_width, frame_height);
+    const uint32_t box_h = 22u;
+    const uint32_t base_y = l.foot_y > 2u * (box_h + 4u) + 4u ? l.foot_y - 2u * (box_h + 4u) - 2u
+                                                              : l.body_top + 36u;
+    for (uint32_t row = 0; row < UI_RESUME_CHOICES; ++row) {
+        const UiRect rect = { l.margin, base_y + row * (box_h + 4u),
+                              frame_width - 2u * l.margin, box_h };
+        if (Inside(rect, tap->x0, tap->y0) && Inside(rect, tap->x1, tap->y1)) {
+            if (state.cursor == row) {
+                return UiResumeStep(state, UI_RESUME_CHOOSE, UI_SETTLING_FRAMES);
+            }
+            state.cursor = row;
+            state.changed = true;
+            return state;
+        }
+    }
+    return state;
+}
+
+static void ComposeProgressSimple(const UiFrame *frame, const UiProgress *progress) {
+    const char *const foot = progress->cancelling ? "Cancelling..."
+                             : progress->quick    ? "Running (quick)..."
+                             : progress->padless  ? "Running..."
+                                                  : "B:Cancel";
+    const SimpleLayout l = SimpleDrawChrome(frame, "AMBERLITH / RUN", NULL, foot,
+                                            progress->cancelling ? FAILED : BACKGROUND);
+    const uint32_t mx = l.margin;
+    const uint32_t max_x = frame->width - mx;
+    uint32_t y = l.body_top + 4u;
+    const uint32_t step = progress->step < progress->steps ? progress->step : progress->steps;
+    char text[128];
+    snprintf(text, sizeof(text), "Step %u/%u: %s", (unsigned)step, (unsigned)progress->steps,
+             progress->step_name != NULL ? progress->step_name : "");
+    SimpleSayFit(frame, mx, y, max_x, TEXT, text);
+    y += 20u;
+    // Progress bar
+    const uint32_t bw = frame->width - 2u * mx;
+    FillRect(frame, mx, y, bw, 8u, BORDER);
+    if (progress->steps > 0u && step > 0u) {
+        const uint32_t done = (uint32_t)((uint64_t)bw * (step - 1u) / progress->steps);
+        const uint32_t now = (uint32_t)((uint64_t)bw * step / progress->steps) - done;
+        FillRect(frame, mx, y, done, 8u, TEXT);
+        FillRect(frame, mx + done, y, now, 8u, SKIPPED);
+    }
+    y += 14u;
+    if (progress->name != NULL && progress->name[0] != '\0' && y + FONTVGA_HEIGHT <= l.foot_y) {
+        SimpleSayFit(frame, mx, y, max_x, DIM, progress->name);
+        y += 18u;
+    }
+    snprintf(text, sizeof(text), "P:%u  F:%u  S:%u", (unsigned)progress->passed,
+             (unsigned)progress->failed, (unsigned)progress->skipped);
+    if (y + FONTVGA_HEIGHT <= l.foot_y) {
+        SimpleSayFit(frame, mx, y, max_x, progress->failed > 0u ? FAILED : PASSED, text);
+        y += 18u;
+    }
+    char elapsed[32];
+    UiElapsedWords(elapsed, sizeof(elapsed), progress->elapsed_ns);
+    snprintf(text, sizeof(text), "Time: %s", elapsed);
+    if (y + FONTVGA_HEIGHT <= l.foot_y) {
+        SimpleSayFit(frame, mx, y, max_x, DIM, text);
+    }
 }

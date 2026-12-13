@@ -2567,6 +2567,58 @@ static void CheckLayout(void) {
     free(pixels);
 }
 
+static void CheckCostModeWords(void) {
+    const RunMode none = ModeFromText(NULL);
+    const RunMode detailed = ModeFromText("detailed");
+    const RunMode quick_all = ModeFromText("quick all");
+    const RunMode quick_pace = ModeFromText("quick pace");
+    const RunMode nowin = ModeFromText("nowindow");
+    const RunMode browse = ModeFromText("browse");
+    const RunMode cost_only = ModeFromText("costonly");
+    const RunMode quick_cost = ModeFromText("quick costonly");
+    const RunMode cost_both = ModeFromText("costboth");
+
+    char key_only[MODE_KEY_MAX];
+    char key_both[MODE_KEY_MAX];
+    ModeKey(key_only, sizeof(key_only), &cost_only);
+    ModeKey(key_both, sizeof(key_both), &cost_both);
+
+    char desc_only[REPORT_NOTE_MAX + 1];
+    char desc_both[REPORT_NOTE_MAX + 1];
+    ModeDescribe(desc_only, sizeof(desc_only), &cost_only, MODE_FAMILIES_PRESENT);
+    ModeDescribe(desc_both, sizeof(desc_both), &cost_both, MODE_FAMILIES_PRESENT);
+
+    const bool gui_default = ModeShowsBootsplash(&none) && ModeShowsLauncher(&none) &&
+                             ModeShowsBootsplash(&detailed) && ModeShowsLauncher(&detailed);
+    const bool headless_bypass = !ModeShowsBootsplash(&quick_all) &&
+                                 !ModeShowsLauncher(&quick_all) &&
+                                 !ModeShowsBootsplash(&quick_pace) &&
+                                 !ModeShowsLauncher(&quick_pace) &&
+                                 !ModeShowsBootsplash(&quick_cost) &&
+                                 !ModeShowsLauncher(&quick_cost) &&
+                                 !ModeShowsBootsplash(&nowin) && !ModeShowsLauncher(&nowin) &&
+                                 !ModeShowsBootsplash(&browse) && ModeOpensBrowser(&browse);
+    const bool cost_flags = cost_only.cost_only && !cost_only.cost_both &&
+                            quick_cost.cost_only && !quick_cost.detailed &&
+                            !cost_both.cost_only && cost_both.cost_both &&
+                            !ModeShowsLauncher(&cost_only) && !ModeShowsLauncher(&cost_both);
+    const bool compat = quick_all.all && !quick_all.detailed && !quick_all.cost_only &&
+                        quick_pace.families_named == MODE_FAMILY_PACE && !quick_pace.detailed &&
+                        detailed.detailed && !detailed.cost_only;
+    const bool keys_ok = strcmp(key_only, "costonly") == 0 && strcmp(key_both, "costboth") == 0 &&
+                         strstr(desc_only, "costonly") != NULL &&
+                         strstr(desc_both, "costboth") != NULL;
+
+    CHECK_TRUE(SUITE,
+               "costonly and costboth parse cleanly, GUI mode is default, and headless mode files "
+               "bypass the bootsplash and launcher",
+               CHECK_NONE, gui_default && headless_bypass && cost_flags && compat && keys_ok,
+               "gui_default %d, headless_bypass %d, cost_flags %d, compat %d, keys %d (\"%.40s\", "
+               "\"%.40s\")",
+               (int)gui_default, (int)headless_bypass, (int)cost_flags, (int)compat, (int)keys_ok,
+               key_only, key_both);
+}
+
 void RunSupport(void) {
     const char *const previous_root = PictureRoot();
     char saved[PICTURE_PATH_MAX];
@@ -2601,6 +2653,7 @@ void RunSupport(void) {
     CheckBitsAndCollisions();
     CheckReportLine();
     CheckLaunchAndMode();
+    CheckCostModeWords();
     CheckLayout();
     RunSupportScreens();
     RunSupportScreenLoops();

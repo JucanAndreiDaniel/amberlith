@@ -2461,6 +2461,144 @@ static void CheckSkipSuites(void) {
                (int)cleared, unreached, handed_back ? "handed back" : "lost");
 }
 
+// ---- Clean-room costonly isolation & Both mode ordering (runner.c) -------------------------
+#ifdef AMBERLITH_HOST
+
+static struct {
+    char log[16][32];
+    uint32_t count;
+    uint32_t progress_calls;
+    uint32_t progress_at_cost;
+    uint32_t before_bench_pos;
+    bool before_bench_called;
+} g_cost_spy;
+
+static void CostSpyRecord(const char *name) {
+    if (g_cost_spy.count < 16u) {
+        snprintf(g_cost_spy.log[g_cost_spy.count], sizeof(g_cost_spy.log[0]), "%s", name);
+        ++g_cost_spy.count;
+    }
+}
+
+static void CostSpySelfcheck(void) {
+    CostSpyRecord("selfcheck");
+}
+static void CostSpySupport(void) {
+    CostSpyRecord("support");
+}
+static void CostSpyReference(void) {
+    CostSpyRecord("reference");
+}
+static void CostSpyCpu(void) {
+    CostSpyRecord("cpu");
+}
+static void CostSpyAudio(void) {
+    CostSpyRecord("audio");
+}
+static void CostSpyDemo(void) {
+    CostSpyRecord("mandelbrot");
+}
+static void CostSpyLibc(void) {
+    CostSpyRecord("libc");
+}
+static void CostSpyCellCost(void) {
+    g_cost_spy.progress_at_cost = g_cost_spy.progress_calls;
+    CostSpyRecord("cellcost");
+}
+
+static void CostSpyProgress(uint32_t number, const char *name, bool timed) {
+    (void)number;
+    (void)name;
+    (void)timed;
+    ++g_cost_spy.progress_calls;
+}
+
+static void CostSpyBeforeBench(void) {
+    g_cost_spy.before_bench_called = true;
+    g_cost_spy.before_bench_pos = g_cost_spy.count;
+}
+
+static const RunnerStep COST_TEST_STEPS[] = {
+    { "selfcheck", CostSpySelfcheck, 0u, false, false },
+    { "support", CostSpySupport, 0u, false, false },
+    { "reference", CostSpyReference, 0u, false, false },
+    { "cpu", CostSpyCpu, 0u, false, true },
+    { "audio", CostSpyAudio, MODE_FAMILY_AUDIO, false, true },
+    { "mandelbrot", CostSpyDemo, MODE_FAMILY_DEMO, false, true },
+    { "libc", CostSpyLibc, MODE_FAMILY_LIBC, false, true },
+    { "cellcost", CostSpyCellCost, MODE_FAMILY_PACE, false, true },
+};
+
+static void CheckCostCleanRoomAndBoth(const char *scratch) {
+    char root[RUNNER_ROOT_MAX + 1u];
+    snprintf(root, sizeof(root), "%.140s/costiso", scratch);
+    const RunnerFrontend frontend = {
+        .root = root,
+        .version = "1.32.0",
+        .build = "test",
+        .hash = "0000001",
+        .steps = COST_TEST_STEPS,
+        .step_count = sizeof(COST_TEST_STEPS) / sizeof(COST_TEST_STEPS[0]),
+        .present = (uint32_t)(MODE_FAMILY_AUDIO | MODE_FAMILY_DEMO | MODE_FAMILY_LIBC |
+                              MODE_FAMILY_PACE),
+        .asked = (uint32_t)(MODE_FAMILY_AUDIO | MODE_FAMILY_DEMO),
+    };
+    const bool has_cost = RunnerHasCostSteps(&frontend);
+
+    // A. Clean-room costonly: runs ONLY cellcost, skips selfcheck/support/reference/cpu/audio/demo
+    //    and fires zero progress redraw callbacks.
+    static Runner runner;
+    memset(&g_cost_spy, 0, sizeof(g_cost_spy));
+    const RunMode only = ModeFromText("quick costonly nojournal");
+    (void)RunnerInit(&runner, &frontend);
+    RunnerStepsForMode(&runner, &only, RunnerFamilies(&runner, &only), false, CostSpyProgress,
+                       CostSpyBeforeBench);
+    const bool only_isolated = g_cost_spy.count == 1u &&
+                               strcmp(g_cost_spy.log[0], "cellcost") == 0 &&
+                               g_cost_spy.progress_calls == 0u && !g_cost_spy.before_bench_called;
+
+    // B. Both mode: runs cellcost FIRST while cold & quiet (0 progress calls), then calls
+    //    before_benchmarks, then runs selfcheck/support/reference/cpu/libc (never re-running
+    //    cellcost!).
+    memset(&g_cost_spy, 0, sizeof(g_cost_spy));
+    const RunMode both = ModeFromText("quick costboth libc nojournal");
+    (void)RunnerInit(&runner, &frontend);
+    RunnerStepsForMode(&runner, &both, RunnerFamilies(&runner, &both), false, CostSpyProgress,
+                       CostSpyBeforeBench);
+    uint32_t cost_runs = 0u;
+    for (uint32_t i = 0; i < g_cost_spy.count; ++i) {
+        if (strcmp(g_cost_spy.log[i], "cellcost") == 0) {
+            ++cost_runs;
+        }
+    }
+    const bool both_ordered = g_cost_spy.count == 6u &&
+                              strcmp(g_cost_spy.log[0], "cellcost") == 0 &&
+                              g_cost_spy.progress_at_cost == 0u &&
+                              g_cost_spy.before_bench_called &&
+                              g_cost_spy.before_bench_pos == 1u &&
+                              strcmp(g_cost_spy.log[1], "selfcheck") == 0 &&
+                              strcmp(g_cost_spy.log[2], "support") == 0 &&
+                              strcmp(g_cost_spy.log[3], "reference") == 0 &&
+                              strcmp(g_cost_spy.log[4], "cpu") == 0 &&
+                              strcmp(g_cost_spy.log[5], "libc") == 0 && cost_runs == 1u &&
+                              g_cost_spy.progress_calls == 5u;
+
+    const bool gone = rmdir(root) == 0;
+
+    CHECK_TRUE(SUITE,
+               "costonly runs only hardware cost probes quietly and costboth runs them first "
+               "before benchmarks",
+               CHECK_NONE, has_cost && only_isolated && both_ordered && gone,
+               "has_cost %d; only count %u first \"%s\" progress %u; both count %u first \"%s\" "
+               "before_pos %u cost_runs %u progress %u; gone %d",
+               (int)has_cost, (unsigned)g_cost_spy.count,
+               g_cost_spy.count > 0u ? g_cost_spy.log[0] : "", (unsigned)g_cost_spy.progress_calls,
+               (unsigned)g_cost_spy.count, g_cost_spy.count > 0u ? g_cost_spy.log[0] : "",
+               (unsigned)g_cost_spy.before_bench_pos, (unsigned)cost_runs,
+               (unsigned)g_cost_spy.progress_calls, (int)gone);
+}
+#endif
+
 void RunSupportJournal(const char *scratch) {
 #ifdef AMBERLITH_HOST
     // A suite skip= leaves out, as a run with the word has one, from the first check on: a check
@@ -2516,5 +2654,6 @@ void RunSupportJournal(const char *scratch) {
     CheckRelaunchTimeout(scratch);
     CheckCancelSteps(scratch);
     CheckLaunchCores(scratch);
+    CheckCostCleanRoomAndBoth(scratch);
 #endif
 }

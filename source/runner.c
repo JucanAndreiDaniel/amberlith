@@ -331,6 +331,66 @@ static bool StepRuns(const RunnerStep *step, uint32_t families) {
     return step->family == 0u || (families & step->family) != 0u;
 }
 
+bool RunnerStepIsCost(const RunnerFrontend *frontend, const RunnerStep *step) {
+    if (step == NULL || step->name == NULL) {
+        return false;
+    }
+    // Judge/always steps (selfcheck, support, reference, cpu), audio, music, and demos never run
+    // inside clean-room hardware cost measurement.
+    if (step->family == 0u ||
+        (step->family & (MODE_FAMILY_AUDIO | MODE_FAMILY_MUSIC | MODE_FAMILY_DEMO)) != 0u) {
+        return false;
+    }
+    if (frontend != NULL && frontend->is_cost_step != NULL) {
+        return frontend->is_cost_step(step);
+    }
+    return step->family == MODE_FAMILY_PACE;
+}
+
+bool RunnerHasCostSteps(const RunnerFrontend *frontend) {
+    if (frontend == NULL || frontend->steps == NULL) {
+        return false;
+    }
+    for (size_t i = 0; i < frontend->step_count; ++i) {
+        if (RunnerStepIsCost(frontend, &frontend->steps[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t RunnerCountNonCostSteps(const RunnerFrontend *frontend, uint32_t families) {
+    if (frontend == NULL || frontend->steps == NULL) {
+        return 0u;
+    }
+    uint32_t count = 0u;
+    for (size_t i = 0; i < frontend->step_count; ++i) {
+        const RunnerStep *const step = &frontend->steps[i];
+        if (!RunnerStepIsCost(frontend, step) && StepRuns(step, families)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+uint32_t RunnerCountSteps(const RunnerFrontend *frontend, const RunMode *mode, uint32_t families) {
+    if (frontend == NULL || frontend->steps == NULL) {
+        return 0u;
+    }
+    uint32_t count = 0u;
+    for (size_t i = 0; i < frontend->step_count; ++i) {
+        const RunnerStep *const step = &frontend->steps[i];
+        if (mode != NULL && mode->cost_only) {
+            count += RunnerStepIsCost(frontend, step) ? 1u : 0u;
+        } else if (mode != NULL && mode->cost_both) {
+            count += (RunnerStepIsCost(frontend, step) || StepRuns(step, families)) ? 1u : 0u;
+        } else {
+            count += StepRuns(step, families) ? 1u : 0u;
+        }
+    }
+    return count;
+}
+
 /// Runs one drawing suite for its time and then for its verdict.
 ///
 /// Each suite opens its own graphics device and closes it before it returns, so the passes before
@@ -562,6 +622,78 @@ void RunnerSteps(Runner *runner, uint32_t families, bool timing, RunnerProgress 
         }
     }
     SayLeftOut();
+}
+
+void RunnerStepsCostOnly(Runner *runner, bool timing) {
+    const RunnerFrontend *const frontend = runner->frontend;
+    const JournalPlan *const plan = &runner->plan;
+    const JournalState *const journal = &runner->journal;
+    BaselineReset();
+    uint32_t step_number = 0;
+    for (size_t i = 0; i < frontend->step_count; ++i) {
+        const RunnerStep *const step = &frontend->steps[i];
+        if (!RunnerStepIsCost(frontend, step)) {
+            continue;
+        }
+        ++step_number;
+        if (plan->start != JOURNAL_FRESH &&
+            (JournalStepDone(journal, step->name) ||
+             (plan->start == JOURNAL_RESUME_STEP && journal->in_step &&
+              strcmp(journal->step.suite, step->name) == 0))) {
+            continue;
+        }
+        if (!LeftOut(step)) {
+            // No progress callback: keep the UI/display completely quiet during cost probes.
+            RunStep(step, step_number, timing, NULL, frontend);
+        }
+    }
+    if (step_number == 0u) {
+        ReportNote("costonly: this target has no hardware cost probe steps registered yet");
+    }
+    SayLeftOut();
+}
+
+void RunnerStepsForMode(Runner *runner, const RunMode *mode, uint32_t families, bool timing,
+                        RunnerProgress progress, void (*before_benchmarks)(void)) {
+    if (mode != NULL && mode->cost_only) {
+        RunnerStepsCostOnly(runner, timing);
+        return;
+    }
+    if (mode != NULL && mode->cost_both) {
+        // Phase 1: clean-room hardware cost probes FIRST while cold and unpolluted, with the
+        // display completely quiet.
+        RunnerStepsCostOnly(runner, timing);
+        if (ReportCancelled()) {
+            return;
+        }
+        if (before_benchmarks != NULL) {
+            before_benchmarks();
+        }
+        // Phase 2: conformance and benchmark suites, skipping cost steps already run in Phase 1.
+        const RunnerFrontend *const frontend = runner->frontend;
+        const JournalPlan *const plan = &runner->plan;
+        const JournalState *const journal = &runner->journal;
+        uint32_t step_number = 0;
+        for (size_t i = 0; i < frontend->step_count; ++i) {
+            const RunnerStep *const step = &frontend->steps[i];
+            if (RunnerStepIsCost(frontend, step) || !StepRuns(step, families)) {
+                continue;
+            }
+            ++step_number;
+            if (plan->start != JOURNAL_FRESH &&
+                (JournalStepDone(journal, step->name) ||
+                 (plan->start == JOURNAL_RESUME_STEP && journal->in_step &&
+                  strcmp(journal->step.suite, step->name) == 0))) {
+                continue;
+            }
+            if (!LeftOut(step)) {
+                RunStep(step, step_number, timing, progress, frontend);
+            }
+        }
+        SayLeftOut();
+        return;
+    }
+    RunnerSteps(runner, families, timing, progress);
 }
 
 void RunnerFinish(Runner *runner, const RunMode *mode, bool timing) {

@@ -46,6 +46,18 @@ uint32_t ScreenStartButtons(uint32_t pad) {
     return MapButtons(MAP, sizeof(MAP) / sizeof(MAP[0]), pad);
 }
 
+uint32_t ScreenLauncherButtons(uint32_t pad) {
+    static const ButtonMap MAP[] = {
+        { SCREEN_PAD_UP, UI_LAUNCHER_UP },
+        { SCREEN_PAD_DOWN, UI_LAUNCHER_DOWN },
+        { SCREEN_PAD_LEFT, UI_LAUNCHER_LEFT },
+        { SCREEN_PAD_RIGHT, UI_LAUNCHER_RIGHT },
+        { SCREEN_PAD_A, UI_LAUNCHER_SELECT },
+        { SCREEN_PAD_PLUS, UI_LAUNCHER_BEGIN },
+    };
+    return MapButtons(MAP, sizeof(MAP) / sizeof(MAP[0]), pad);
+}
+
 uint32_t ScreenResumeButtons(uint32_t pad) {
     static const ButtonMap MAP[] = {
         { SCREEN_PAD_UP, UI_RESUME_UP },
@@ -239,6 +251,123 @@ bool ScreensStart(const ScreenBackend *backend, const UiStartInfo *info, UiStart
         Wait(backend, opened);
     }
     *chosen = state;
+    return true;
+}
+
+bool ScreensSplash(const ScreenBackend *backend, const UiSplashInfo *info) {
+    if (backend == NULL || !Open(backend)) {
+        return false;
+    }
+    if (backend->pad_begin != NULL) {
+        backend->pad_begin();
+    }
+    UiTouch touch;
+    UiTouchReset(&touch);
+    const uint64_t opened = backend->now_ns();
+    uint32_t shown_step = UINT32_MAX;
+    uint32_t frames_seen = 0u;
+    while (Alive(backend)) {
+        uint32_t held = 0u, down = 0u;
+        ReadPad(backend, &held, &down);
+        UiTap tap;
+        const UiTouchEvent touched = ReadTouch(backend, &touch, frames_seen, &tap);
+        if (frames_seen >= UI_SETTLING_FRAMES && (down != 0u || touched != UI_TOUCH_NONE)) {
+            break;
+        }
+        if (frames_seen < UI_SETTLING_FRAMES) {
+            ++frames_seen;
+        }
+        const uint64_t elapsed = backend->now_ns() - opened;
+        if (elapsed >= UI_SPLASH_NANOSECONDS) {
+            break;
+        }
+        // Quantize progress to 10 steps so weak systems redraw at most 10 times during splash.
+        const uint32_t step = (uint32_t)((elapsed * 10u) / UI_SPLASH_NANOSECONDS);
+        if (step != shown_step) {
+            UiFrame frame;
+            if (backend->frame_begin(&frame)) {
+                UiComposeSplash(&frame, info, step * 100u);
+                backend->frame_end();
+            }
+            shown_step = step;
+        }
+        if (backend->pad != NULL || backend->touch != NULL) {
+            backend->sleep_ns(SCREEN_FRAME_NANOSECONDS);
+        } else {
+            backend->sleep_ns(UI_SPLASH_NANOSECONDS / 10u);
+        }
+    }
+    return true;
+}
+
+bool ScreensLauncher(const ScreenBackend *backend, const UiLaunchInfo *info, UiLaunchState opening,
+                     UiLaunchState *chosen) {
+    if (backend == NULL || info == NULL || chosen == NULL) {
+        return false;
+    }
+    UiLaunchState state = opening;
+    *chosen = state;
+    if (!Open(backend)) {
+        return false;
+    }
+    if (backend->pad_begin != NULL) {
+        backend->pad_begin();
+    }
+    UiTouch touch;
+    UiTouchReset(&touch);
+    const uint64_t opened = backend->now_ns();
+    bool pressed = false;
+    uint32_t shown_left = UINT32_MAX;
+    uint32_t frames_seen = 0u;
+    while (Alive(backend) && !state.decided) {
+        uint32_t held = 0u, down = 0u;
+        ReadPad(backend, &held, &down);
+        if (frames_seen >= UI_SETTLING_FRAMES && down != 0u) {
+            pressed = true;
+        }
+        state = UiLauncherStep(state, ScreenLauncherButtons(down), frames_seen, info);
+        UiTap tap;
+        const UiTouchEvent touched = ReadTouch(backend, &touch, frames_seen, &tap);
+        pressed = pressed || touched != UI_TOUCH_NONE;
+        if (touched == UI_TOUCH_TAP) {
+            state = UiLauncherTap(state, &tap, backend->width, backend->height, info);
+        }
+        if (frames_seen < UI_SETTLING_FRAMES) {
+            ++frames_seen;
+        }
+        const uint64_t elapsed = backend->now_ns() - opened;
+        if (UiStartTimesOut(elapsed, pressed)) {
+            break;
+        }
+        const uint32_t left = UiStartSecondsLeft(elapsed, pressed);
+        if (state.changed || left != shown_left) {
+            UiFrame frame;
+            if (backend->frame_begin(&frame)) {
+                UiComposeLauncher(&frame, info, state, left);
+                backend->frame_end();
+            }
+            state.changed = false;
+            shown_left = left;
+        }
+        Wait(backend, opened);
+    }
+    if (!state.decided) {
+        state.chosen = state.cursor;
+    }
+    *chosen = state;
+    return true;
+}
+
+bool ScreensShowCostQuiet(const ScreenBackend *backend, const char *heading, const char *target) {
+    if (backend == NULL || !IsOpen(backend)) {
+        return false;
+    }
+    UiFrame frame;
+    if (!backend->frame_begin(&frame)) {
+        return false;
+    }
+    UiComposeCostQuiet(&frame, heading, target);
+    backend->frame_end();
     return true;
 }
 

@@ -485,6 +485,51 @@ static void CheckPinned(void) {
 }
 #endif
 
+static void CheckSplashAndLauncherLoops(void) {
+    const ScreenBackend with_pad = Backend(false);
+    const UiSplashInfo splash = { "1.32.0", "test", "Switch", NULL };
+    // Unattended bootsplash finishes at UI_SPLASH_NANOSECONDS.
+    Reset(NULL, 0u);
+    const bool splash_shown = ScreensSplash(&with_pad, &splash);
+    const bool splash_timed = splash_shown && g_fake.frames >= 1u &&
+                              g_fake.clock >= UI_SPLASH_NANOSECONDS;
+
+    // Any press after settling skips the bootsplash immediately.
+    static const PadStep SKIP_SPLASH[] = { { 0u, 0u }, { SECOND / 4u, SCREEN_PAD_A } };
+    Reset(SKIP_SPLASH, 2u);
+    const bool skipped = ScreensSplash(&with_pad, &splash) && g_fake.clock < SECOND;
+
+    // Launch chooser: LEFT selects Measure Costs, A confirms immediately.
+    const UiLaunchInfo linfo = { "Amberlith 1.32.0 (test)", "Switch", true, true, false };
+    const RunMode empty = ModeFromText(NULL);
+    static const PadStep PICK_COSTS[] = { { 0u, 0u },
+                                          { SECOND / 2u, SCREEN_PAD_LEFT },
+                                          { SECOND, 0u },
+                                          { 3u * SECOND / 2u, SCREEN_PAD_A } };
+    Reset(PICK_COSTS, 4u);
+    UiLaunchState chosen;
+    const bool launched =
+        ScreensLauncher(&with_pad, &linfo, UiLauncherOpen(&empty, &linfo), &chosen);
+    const bool picked_costs = launched && chosen.decided && chosen.chosen == UI_LAUNCH_COSTS &&
+                              g_fake.frames >= 2u && g_fake.clock < 2u * SECOND;
+
+    // Clean-room quiet notice draws one static frame when open, zero when closed.
+    Reset(NULL, 0u);
+    const bool closed_skip = !ScreensShowCostQuiet(&with_pad, "Amberlith 1.32.0", "Switch") &&
+                             g_fake.frames == 0u;
+    g_fake.up = true;
+    const bool quiet_once = ScreensShowCostQuiet(&with_pad, "Amberlith 1.32.0", "Switch") &&
+                            g_fake.frames == 1u;
+
+    CHECK_TRUE(SUITE,
+               "the bootsplash skips on input, the launcher picks Measure Costs, and the quiet "
+               "notice draws one frame",
+               CHECK_NONE, splash_timed && skipped && picked_costs && closed_skip && quiet_once,
+               "splash timed %d skipped %d; launcher costs %d; quiet closed %d once %d",
+               (int)splash_timed, (int)skipped, (int)picked_costs, (int)closed_skip,
+               (int)quiet_once);
+}
+
 void RunSupportScreenLoops(void) {
     g_fake.pixels = (uint8_t *)calloc(1, FRAME_BYTES);
     g_fake.direct = (uint8_t *)calloc(1, FRAME_BYTES);
@@ -505,6 +550,7 @@ void RunSupportScreenLoops(void) {
     CheckProgressLoop();
     CheckResultsLoop();
     CheckShowImage();
+    CheckSplashAndLauncherLoops();
 #ifdef AMBERLITH_HOST
     CheckPinned();
 #endif

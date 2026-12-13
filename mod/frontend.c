@@ -696,7 +696,13 @@ int ModRun(const ModStart *start) {
     const bool screens = mode.detailed && window.wanted && ScreensUp();
     if (runner.plan.start == JOURNAL_FRESH) {
         if (screens) {
-            StartScreen(&mode, RunnerFamilies(&runner, &mode), heading);
+            if (ModeShowsBootsplash(&mode)) {
+                const UiSplashInfo splash = { AMBERLITH_VERSION, AMBERLITH_BUILD, "Mod", NULL };
+                ScreenSplash(&splash);
+            }
+            if (!mode.cost_only && !mode.cost_both) {
+                StartScreen(&mode, RunnerFamilies(&runner, &mode), heading);
+            }
         }
         RunnerBeginJournal(&runner, &from_file, &mode);
     }
@@ -716,17 +722,18 @@ int ModRun(const ModStart *start) {
     WimsyShapeAsk(&mode.shape);
     DemoSetFrames(mode.frames);
     DemoSetTiming(timing);
-    uint32_t steps = 0;
-    for (size_t i = 0; i < sizeof(STEPS) / sizeof(STEPS[0]); ++i) {
-        steps += STEPS[i].family == 0u || (families & STEPS[i].family) != 0u ? 1u : 0u;
-    }
+    const uint32_t steps = RunnerCountSteps(&FRONTEND, &mode, families);
     ReportRetain(screens);
-    const bool progress = screens && !mode.no_progress;
-    if (progress) {
+    const bool progress = screens && !mode.no_progress && !mode.cost_only;
+    if (screens && (mode.cost_only || mode.cost_both)) {
+        ScreenShowCostQuiet(heading, "Mod");
+    }
+    if (progress && !mode.cost_both) {
         ScreenProgressBegin(heading, runner.run_directory, steps);
         (void)ReportSetWatcher(ScreenProgressWatch);
     }
-    RunnerSteps(&runner, families, timing, progress ? ScreenProgressStep : NULL);
+    RunnerStepsForMode(&runner, &mode, families, timing, progress ? ScreenProgressStep : NULL,
+                       NULL);
     if (progress) {
         (void)ReportSetWatcher(NULL);
         ScreenProgressEnd();

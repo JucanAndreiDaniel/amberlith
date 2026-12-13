@@ -267,6 +267,25 @@ icon: static/wimsy-amberlith.svg tools/cover.py
 	magick $(BUILD)/icon-nds.png -background '#1b1b1f' -alpha remove -alpha off -colors 16 -type Palette -compress none BMP3:nds/icon.bmp
 	rsvg-convert -w 176 -h 176 static/icon.svg -o $(BUILD)/icon-ps3.png
 	magick $(BUILD)/icon-ps3.png -background '#1b1b1f' -gravity center -extent 320x176 -alpha remove -alpha off -strip ps3/ICON0.PNG
+	rsvg-convert -w 128 -h 128 static/icon.svg -o $(BUILD)/icon-vita.png
+	magick $(BUILD)/icon-vita.png -background '#1b1b1f' -alpha remove -alpha off -colors 256 -strip PNG8:vita/icon0.png
+	rsvg-convert -w 240 -h 240 static/icon.svg -o $(BUILD)/icon-vita-bg.png
+	magick $(BUILD)/icon-vita-bg.png -background '#1b1b1f' -gravity center -extent 840x500 -alpha remove -alpha off -colors 256 -strip PNG8:vita/livearea/bg.png
+	rsvg-convert -w 150 -h 150 static/icon.svg -o $(BUILD)/icon-vita-startup.png
+	magick $(BUILD)/icon-vita-startup.png -background '#1b1b1f' -gravity center -extent 280x158 -alpha remove -alpha off -colors 256 -strip PNG8:vita/livearea/startup.png
+	rsvg-convert -w 512 -h 512 static/icon.svg -o $(BUILD)/icon-ps4.png
+	magick $(BUILD)/icon-ps4.png -background '#1b1b1f' -alpha remove -alpha off -strip ps4/icon0.png
+	rsvg-convert -w 48 -h 48 static/icon.svg -o $(BUILD)/icon-gc.png
+	magick $(BUILD)/icon-gc.png -background '#1b1b1f' -gravity center -extent 128x48 -alpha remove -alpha off -strip gc/icon.png
+	for pair in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do \
+		dpi=$${pair%%:*}; sz=$${pair##*:}; \
+		mkdir -p android/src/main/res/mipmap-$$dpi; \
+		rsvg-convert -w $$sz -h $$sz static/icon.svg -o $(BUILD)/icon-and-$$sz.png; \
+		magick $(BUILD)/icon-and-$$sz.png -background '#1b1b1f' -alpha remove -alpha off -strip android/src/main/res/mipmap-$$dpi/ic_launcher.png; \
+	done
+	mkdir -p android/src/main/res/drawable-nodpi
+	rsvg-convert -w 288 -h 288 static/icon.svg -o $(BUILD)/icon-and-fg.png
+	magick $(BUILD)/icon-and-fg.png -background none -gravity center -extent 432x432 -strip android/src/main/res/drawable-nodpi/ic_launcher_foreground.png
 wimsy-picture: static/wimsy-amberlith.svg tools/wimsy-picture.py
 	python3 tools/wimsy-picture.py
 .PHONY: icon wimsy-picture

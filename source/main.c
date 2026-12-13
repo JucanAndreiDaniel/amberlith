@@ -677,6 +677,19 @@ static int Browse(const RunMode *mode, UiTab tab, const UiStartState *start, boo
     return 0;
 }
 
+static char g_running_heading[96];
+static uint32_t g_benchmark_steps;
+static bool g_benchmark_quick;
+static bool g_benchmark_detailed;
+static bool g_benchmark_progress;
+
+static void StartBenchmarkProgress(void) {
+    if (g_benchmark_progress) {
+        ViewerProgressBegin(g_running_heading, runner.run_directory, g_benchmark_steps,
+                            g_benchmark_quick, g_benchmark_detailed);
+    }
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -720,18 +733,34 @@ int main(int argc, char **argv) {
     // launch's start screen chose. A new detailed run's start screen chooses it, and the
     // journal begins once it has.
     mode = ViewerModeWithPad(mode);
+    snprintf(g_running_heading, sizeof(g_running_heading), "Amberlith %s (%s)", AMBERLITH_VERSION,
+             AMBERLITH_BUILD);
     if (runner.plan.start == JOURNAL_FRESH) {
         const RunMode asked = mode;
         UiStartState start = UiStartOpen(&asked, MODE_FAMILIES_PRESENT);
         uint32_t tab = 0u;
+        if (ModeShowsBootsplash(&mode)) {
+            const UiSplashInfo splash = { AMBERLITH_VERSION, AMBERLITH_BUILD, "Switch", NULL };
+            (void)ScreensSplash(ViewerBackend(), &splash);
+        }
         if (ModeOpensBrowser(&mode)) {
             FillStartInfo(&asked);
             tab = UI_TAB_SUITES;
-        } else if (mode.detailed) {
-            mode = StartScreen(&asked, &start);
-            tab = start.tab_asked;
-            if (tab == 0u) {
-                ScreensSaveMode(runner.mode_path, &mode);
+        } else if (ModeShowsLauncher(&mode)) {
+            const UiLaunchInfo linfo = { g_running_heading, "Switch",
+                                         RunnerHasCostSteps(&FRONTEND), true, false };
+            UiLaunchState lchosen;
+            if (ScreensLauncher(ViewerBackend(), &linfo, UiLauncherOpen(&asked, &linfo),
+                                &lchosen)) {
+                if (lchosen.chosen == UI_LAUNCH_CONFIGURE) {
+                    mode = StartScreen(&asked, &start);
+                    tab = start.tab_asked;
+                    if (tab == 0u) {
+                        ScreensSaveMode(runner.mode_path, &mode);
+                    }
+                } else {
+                    mode = UiLauncherApplyMode(lchosen.chosen, asked);
+                }
             }
         }
         if (tab != 0u) {
@@ -771,21 +800,28 @@ int main(int argc, char **argv) {
     Tex8kSetTiming(timing);
     Tex8kSetVram(mode.vram);
     PaceSetTiming(timing);
-    // The running screen, for a run with a screen: a detailed one, or one the start screen made
-    // quick. Counted over every step the run has, done ones included, so a launch that goes on
-    // says how far the whole run is.
-    uint32_t steps = 0;
-    for (size_t i = 0; i < sizeof(STEPS) / sizeof(STEPS[0]); ++i) {
-        steps += STEPS[i].family == 0u || (families & STEPS[i].family) != 0u ? 1u : 0u;
+    const uint32_t steps = RunnerCountSteps(&FRONTEND, &mode, families);
+    PadSetHeading(g_running_heading);
+    TouchSetHeading(g_running_heading);
+    g_benchmark_steps =
+        mode.cost_both ? RunnerCountNonCostSteps(&FRONTEND, families) : steps;
+    g_benchmark_quick = !mode.detailed;
+    g_benchmark_detailed = mode.detailed;
+    g_benchmark_progress = !mode.no_progress;
+    if (mode.cost_only || mode.cost_both) {
+        // Keep the display completely quiet/quiesced during clean-room hardware cost probes.
+        if (mode.detailed) {
+            (void)ScreensShowCostQuiet(ViewerBackend(), g_running_heading, "Switch");
+        }
+        RunnerStepsForMode(&runner, &mode, families, timing, ViewerProgressStep,
+                           StartBenchmarkProgress);
+    } else {
+        if (!mode.no_progress) {
+            ViewerProgressBegin(g_running_heading, runner.run_directory, steps, !mode.detailed,
+                                mode.detailed);
+        }
+        RunnerStepsForMode(&runner, &mode, families, timing, ViewerProgressStep, NULL);
     }
-    static char running[96];
-    snprintf(running, sizeof(running), "Amberlith %s (%s)", AMBERLITH_VERSION, AMBERLITH_BUILD);
-    PadSetHeading(running);
-    TouchSetHeading(running);
-    if (!mode.no_progress) {
-        ViewerProgressBegin(running, runner.run_directory, steps, !mode.detailed, mode.detailed);
-    }
-    RunnerSteps(&runner, families, timing, ViewerProgressStep);
     ViewerProgressEnd();
     RunnerFinish(&runner, &mode, timing);
 

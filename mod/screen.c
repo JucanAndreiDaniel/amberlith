@@ -419,6 +419,14 @@ bool ScreenShowImage(const uint8_t *pixels, uint32_t width, uint32_t height) {
     return ScreensShowImage(&BACKEND, pixels, width, height) && g_screen.error[0] == '\0';
 }
 
+void ScreenSplash(const UiSplashInfo *info) {
+    (void)ScreensSplash(&BACKEND, info);
+}
+
+void ScreenShowCostQuiet(const char *heading, const char *target) {
+    (void)ScreensShowCostQuiet(&BACKEND, heading, target);
+}
+
 void ScreenStart(const UiStartInfo *info, UiStartState state) {
     UiStartState chosen;
     (void)ScreensStart(&BACKEND, info, state, &chosen);

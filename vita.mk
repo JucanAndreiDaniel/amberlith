@@ -84,8 +84,13 @@ $(BUILD)/eboot.bin: $(BUILD)/amberlith.elf
 $(BUILD)/param.sfo: VERSION
 	$(VITASDK)/bin/vita-mksfoex -s TITLE_ID=$(TITLE_ID) -s APP_VER=01.00 "$(APP_TITLE)" $@
 
-$(VPK): $(BUILD)/eboot.bin $(BUILD)/param.sfo
-	$(VITASDK)/bin/vita-pack-vpk -s $(BUILD)/param.sfo -b $(BUILD)/eboot.bin $@
+$(VPK): $(BUILD)/eboot.bin $(BUILD)/param.sfo vita/icon0.png vita/livearea/bg.png \
+        vita/livearea/startup.png vita/livearea/template.xml
+	$(VITASDK)/bin/vita-pack-vpk -s $(BUILD)/param.sfo -b $(BUILD)/eboot.bin \
+		-a vita/icon0.png=sce_sys/icon0.png \
+		-a vita/livearea/bg.png=sce_sys/livearea/contents/bg.png \
+		-a vita/livearea/startup.png=sce_sys/livearea/contents/startup.png \
+		-a vita/livearea/template.xml=sce_sys/livearea/contents/template.xml $@
 
 clean:
 	rm -rf $(BUILD)

@@ -130,6 +130,10 @@ static const RunnerStep STEPS[] = {
     ((uint32_t)(MODE_FAMILY_LIBC | MODE_FAMILY_GRAPHICS | MODE_FAMILY_NET | MODE_FAMILY_JNI |      \
                 MODE_FAMILY_FRAMEWORK))
 
+static bool IsGpuProbeStep(const RunnerStep *step) {
+    return strcmp(step->name, "adreno") == 0 || strcmp(step->name, "mali") == 0;
+}
+
 // Every family runs when the file names none: none of them needs a person, a server or sound.
 static RunnerFrontend g_android = {
     .version = AMBERLITH_VERSION,
@@ -139,6 +143,7 @@ static RunnerFrontend g_android = {
     .step_count = sizeof(STEPS) / sizeof(STEPS[0]),
     .present = ANDROID_FAMILIES,
     .asked = 0u,
+    .is_cost_step = IsGpuProbeStep,
 };
 
 static Runner g_runner;
@@ -173,10 +178,6 @@ static void NoteDevice(const char *java) {
     static const char *const ABI = "another ABI";
 #endif
     ReportNote("device: %s, native library %s, page size %ld", java, ABI, sysconf(_SC_PAGESIZE));
-}
-
-static bool IsGpuProbeStep(const RunnerStep *step) {
-    return strcmp(step->name, "adreno") == 0 || strcmp(step->name, "mali") == 0;
 }
 
 static bool InitFrontend(JNIEnv *env, jclass engine, jstring root, jstring tmp,
@@ -247,7 +248,7 @@ JNIEXPORT jint JNICALL Java_org_scarletnx_amberlith_Engine_nativeRun(JNIEnv *env
         (*env)->ReleaseStringUTFChars(env, device, device_chars);
     }
     const bool timing = !mode.no_timing;
-    RunnerSteps(&g_runner, families, timing, NULL);
+    RunnerStepsForMode(&g_runner, &mode, families, timing, NULL, NULL);
     RunnerFinish(&g_runner, &mode, timing);
     g_frontend.active = false;
     AndroidSetLogSink(NULL);

@@ -29,7 +29,8 @@ APP_HASH    := $(strip $(shell git describe --always --dirty --abbrev=7 --exclud
 
 # The DS's ARM946E-S, in Thumb: the program and its data share 4 MiB of main memory
 ARCH    := -march=armv5te -mtune=arm946e-s -mthumb
-SOURCES := $(shell grep -v '^\#' source/portable.txt) nds/platform_nds.c nds/frontend.c
+SOURCES := $(shell grep -v '^\#' source/portable.txt) nds/platform_nds.c nds/frontend.c \
+           nds/screen.c
 OBJECTS := $(patsubst %.c,$(BUILD)/%.o,$(SOURCES))
 # libnds's and calico's headers as the system's: C23 holds this program's code, not theirs. Each
 # function and object in a section of its own, so the link keeps only what the DS's steps reach.

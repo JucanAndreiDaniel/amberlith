@@ -27,7 +27,8 @@ APP_HASH    := $(strip $(shell git describe --always --dirty --abbrev=7 --exclud
 
 # The 3DS's ARM11 MPCore, with its VFPv2 and the thread pointer read through the kernel
 ARCH    := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
-SOURCES := $(shell grep -v '^\#' source/portable.txt) 3ds/platform_3ds.c 3ds/frontend.c 3ds/ctrsvc.c
+SOURCES := $(shell grep -v '^\#' source/portable.txt) 3ds/platform_3ds.c 3ds/frontend.c 3ds/ctrsvc.c \
+           3ds/screen.c
 OBJECTS := $(patsubst %.c,$(BUILD)/%.o,$(SOURCES))
 # libctru's headers as the system's: C23 holds this program's code, not theirs
 CFLAGS  := -std=c23 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter -MMD -MP $(ARCH) -D__3DS__ \

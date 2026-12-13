@@ -118,7 +118,7 @@ static void *Run(void *unused) {
                    "report is closed, as a quick one does");
     }
     const bool timing = !mode.no_timing;
-    RunnerSteps(runner, families, timing, Progress);
+    RunnerStepsForMode(runner, &mode, families, timing, Progress, nullptr);
     RunnerFinish(runner, &mode, timing);
     g_frontend_ps2.failed = (int)ReportFailed();
     scr_printf("%d failed; the report is in %s\n", g_frontend_ps2.failed, runner->report_path);

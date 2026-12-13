@@ -116,10 +116,26 @@ void ScreensSaveMode(const char *mode_path, RunMode *mode);
 void ScreensAskToGoOn(const ScreenBackend *backend, Runner *runner, const RunMode *mode,
                       const char *heading);
 
-/// The start screen's, the resume screen's and the results' buttons, from the pad's.
+/// The start screen's, the launcher's, the resume screen's and the results' buttons, from the pad's.
 uint32_t ScreenStartButtons(uint32_t pad);
+uint32_t ScreenLauncherButtons(uint32_t pad);
 uint32_t ScreenResumeButtons(uint32_t pad);
 uint32_t ScreenResultButtons(uint32_t pad);
+
+/// Shows the unified Amberlith bootsplash briefly (UI_SPLASH_NANOSECONDS) in Full or Simple tier,
+/// skippable immediately after pad settling by any button or touch tap. Leaves the display open
+/// for the launch chooser. False when there was no display to open.
+bool ScreensSplash(const ScreenBackend *backend, const UiSplashInfo *info);
+
+/// Shows the primary two-choice launch screen (Measure Costs / Benchmarks & Tests / Both /
+/// Configure) until a choice is confirmed or unattended timeout (UI_START_NANOSECONDS) expires.
+/// False, with @p chosen as @p opening, when there was no screen to open.
+bool ScreensLauncher(const ScreenBackend *backend, const UiLaunchInfo *info, UiLaunchState opening,
+                     UiLaunchState *chosen);
+
+/// Draws one static clean-room cost measurement frame on an already-open display and returns
+/// without starting any background redraw loop or keeper thread. False when no display is open.
+bool ScreensShowCostQuiet(const ScreenBackend *backend, const char *heading, const char *target);
 
 /// Shows the start screen from @p opening until the run begins: A on begin, plus from any row, or
 /// nothing pressed for UI_START_NANOSECONDS; with no pad, until the countdown ends. @p chosen

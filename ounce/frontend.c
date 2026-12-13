@@ -122,7 +122,7 @@ int main(int argc, char **argv) {
                    NVN_LAYER_API_MAJOR, NVN_LAYER_API_MINOR);
     }
     const bool timing = !mode.no_timing;
-    RunnerSteps(&runner, families, timing, NULL);
+    RunnerStepsForMode(&runner, &mode, families, timing, NULL, NULL);
     RunnerFinish(&runner, &mode, timing);
     return ReportFailed() == 0 ? 0 : 1;
 }

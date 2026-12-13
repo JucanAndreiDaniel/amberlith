@@ -34,7 +34,7 @@ OBJECTS := $(patsubst %.c,$(BUILD)/%.o,$(SOURCES))
 # keeps 16 timed cases, 8 KiB, where the others keep 2048 in 1 MiB: the GBA writes no baseline file,
 # and its steps time nothing.
 CFLAGS  := -std=gnu23 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter -MMD -MP $(ARCH) \
-           -ffunction-sections -fdata-sections -DBASELINE_CASES_MAX=16u \
+           -ffunction-sections -fdata-sections -DBASELINE_CASES_MAX=16u -DAMBERLITH_ONE_THREAD \
            -Isource -Igba -isystem $(LIBGBA)/include \
            -DAMBERLITH_VERSION='"$(APP_VERSION)"' -DAMBERLITH_BUILD='"$(APP_BUILD)"' \
            -DAMBERLITH_HASH='"$(APP_HASH)"'

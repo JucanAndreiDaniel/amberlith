@@ -1328,7 +1328,7 @@ static void CheckEdges(Fixture *f) {
     static const struct {
         uint32_t width;
         uint32_t height;
-    } SMALL[] = { { 24u, 100u }, { 1280u, 140u }, { 639u, 720u } };
+    } SMALL[] = { { 24u, 100u }, { 1280u, 140u }, { 239u, 160u }, { 240u, 159u } };
     uint32_t spilled = 0;
     uint32_t shouted = 0;
     for (size_t i = 0; i < sizeof(SMALL) / sizeof(SMALL[0]); ++i) {
@@ -2092,7 +2092,7 @@ static void CheckResumeScreen(Fixture *f) {
                                            row1 + 2u * UI_ROW_HEIGHT, INK);
     const uint32_t not_counting =
         CountColour(&frame, 0, COUNTDOWN_TOP, FRAME_WIDTH, BAND_TOP, FAILED);
-    const UiFrame small = { f->pixels, 320u, 200u, 320u * 4u };
+    const UiFrame small = { f->pixels, 160u, 100u, 160u * 4u };
     UiComposeResume(&small, &info, over, 3u);
     const uint32_t small_lit = CountLit(&small, 0u, small.height);
     CHECK_TRUE(SUITE, "the resume screen shows where it stopped and which choice the cursor is on",
@@ -3067,6 +3067,217 @@ static void CheckTouchScreen(Fixture *f) {
                (unsigned)row, (unsigned)fingers);
 }
 
+/// Unified bootsplash, two-big-choice launch screen, clean-room quiet notice, and Simple tier
+/// rendering + navigation across small console resolutions (240x160 .. 960x544) and Full HD.
+static void CheckUnifiedTiersAndSplash(Fixture *f) {
+    const bool tiers_ok = UiTierFor(239u, 160u) == UI_TIER_TOO_SMALL &&
+                          UiTierFor(240u, 159u) == UI_TIER_TOO_SMALL &&
+                          UiTierFor(240u, 160u) == UI_TIER_SIMPLE &&
+                          UiTierFor(256u, 192u) == UI_TIER_SIMPLE &&
+                          UiTierFor(320u, 224u) == UI_TIER_SIMPLE &&
+                          UiTierFor(320u, 240u) == UI_TIER_SIMPLE &&
+                          UiTierFor(400u, 240u) == UI_TIER_SIMPLE &&
+                          UiTierFor(640u, 480u) == UI_TIER_SIMPLE &&
+                          UiTierFor(960u, 544u) == UI_TIER_SIMPLE &&
+                          UiTierFor(1279u, 720u) == UI_TIER_SIMPLE &&
+                          UiTierFor(1280u, 720u) == UI_TIER_FULL &&
+                          UiTierFor(1920u, 1080u) == UI_TIER_FULL;
+
+    static const struct {
+        uint32_t width;
+        uint32_t height;
+        const char *target;
+    } SIZES[] = {
+        { 240u, 160u, "GBA" },   { 256u, 192u, "NDS" },  { 320u, 224u, "MD" },
+        { 320u, 240u, "PS1" },   { 400u, 240u, "3DS" },  { 640u, 480u, "GC" },
+        { 960u, 544u, "Vita" },  { 1280u, 720u, "PS3" },
+    };
+    uint32_t splash_spilled = 0u;
+    uint32_t splash_empty = 0u;
+    uint32_t splash_same = 0u;
+    uint32_t launcher_spilled = 0u;
+    uint32_t launcher_empty = 0u;
+    uint32_t launcher_same = 0u;
+    uint32_t cards_bad = 0u;
+    uint32_t simple_spilled = 0u;
+    uint32_t simple_empty = 0u;
+
+    for (size_t i = 0; i < sizeof(SIZES) / sizeof(SIZES[0]); ++i) {
+        const uint32_t w = SIZES[i].width;
+        const uint32_t h = SIZES[i].height;
+        const UiFrame frame = { f->pixels, w, h, w * 4u };
+        const size_t used = (size_t)frame.pitch * h;
+
+        // 1. Unified bootsplash in both Full and Simple tiers
+        const UiSplashInfo splash = { "1.32.0", "test", SIZES[i].target, NULL };
+        memset(f->pixels, 0, used);
+        memset(f->pixels + used, 0xA5, sizeof(f->pixels) - used);
+        UiComposeSplash(&frame, &splash, 0u);
+        for (size_t b = used; b < sizeof(f->pixels); ++b) {
+            if (f->pixels[b] != 0xA5) {
+                ++splash_spilled;
+                break;
+            }
+        }
+        const uint32_t ink0 = CountColour(&frame, 0, 0, w, h, INK);
+        const uint32_t amber0 = CountColour(&frame, 0, 0, w, h, SKIPPED);
+        if (ink0 == 0u || amber0 == 0u) {
+            ++splash_empty;
+        }
+        UiComposeSplash(&frame, &splash, 1000u);
+        const uint32_t amber1 = CountColour(&frame, 0, 0, w, h, SKIPPED);
+        if (amber1 <= amber0) {
+            ++splash_same;
+        }
+
+        // 2. Two-big-choice launch screen + Both + Configure
+        const UiLaunchInfo linfo = { "Amberlith 1.32.0 (test)", SIZES[i].target, true, true,
+                                     false };
+        const RunMode empty_mode = ModeFromText(NULL);
+        UiLaunchState lstate = UiLauncherOpen(&empty_mode, &linfo);
+        for (uint32_t c = 0; c < UI_LAUNCH_CHOICES; ++c) {
+            const UiRect r = UiLauncherCardRect(w, h, (UiLaunchChoice)c, &linfo);
+            if (r.width == 0u || r.height == 0u || r.x + r.width > w || r.y + r.height > h) {
+                ++cards_bad;
+            }
+        }
+        memset(f->pixels + used, 0xA5, sizeof(f->pixels) - used);
+        UiComposeLauncher(&frame, &linfo, lstate, 10u);
+        for (size_t b = used; b < sizeof(f->pixels); ++b) {
+            if (f->pixels[b] != 0xA5) {
+                ++launcher_spilled;
+                break;
+            }
+        }
+        const uint32_t l_lit0 = CountLitIn(&frame, 0, 0, w, h);
+        if (l_lit0 < 100u) {
+            ++launcher_empty;
+        }
+        uint64_t h0 = 1469598103934665603ull;
+        for (size_t b = 0; b < used; ++b) {
+            h0 = (h0 ^ f->pixels[b]) * 1099511628211ull;
+        }
+        lstate = UiLauncherStep(lstate, UI_LAUNCHER_LEFT, UI_SETTLING_FRAMES, &linfo);
+        UiComposeLauncher(&frame, &linfo, lstate, 10u);
+        uint64_t h1 = 1469598103934665603ull;
+        for (size_t b = 0; b < used; ++b) {
+            h1 = (h1 ^ f->pixels[b]) * 1099511628211ull;
+        }
+        if (h0 == h1) {
+            ++launcher_same;
+        }
+
+        // 3. Clean-room quiet notice + Simple-tier Results/Start/Resume/Progress/Countdown
+        memset(f->pixels + used, 0xA5, sizeof(f->pixels) - used);
+        UiComposeCostQuiet(&frame, "Amberlith 1.32.0", SIZES[i].target);
+        UiCompose(&frame, &f->run, UiStart(&f->run), NULL);
+        UiComposeCountdown(&frame, 7u, false);
+        UiStartInfo sinfo;
+        memset(&sinfo, 0, sizeof(sinfo));
+        sinfo.heading = "Amberlith 1.32.0";
+        sinfo.families_present = MODE_FAMILIES_PRESENT;
+        UiComposeStart(&frame, &sinfo, UiStartOpen(&empty_mode, MODE_FAMILIES_PRESENT), 5u);
+        UiResumeInfo rinfo;
+        memset(&rinfo, 0, sizeof(rinfo));
+        rinfo.heading = "Amberlith 1.32.0";
+        rinfo.where = "stopped in cpu";
+        rinfo.steps = 4u;
+        rinfo.steps_done = 2u;
+        UiComposeResume(&frame, &rinfo, UiResumeOpen(), 4u);
+        UiProgress prog;
+        memset(&prog, 0, sizeof(prog));
+        prog.heading = "Amberlith 1.32.0";
+        prog.step = 2u;
+        prog.steps = 5u;
+        prog.step_name = "libc";
+        prog.name = "snprintf";
+        prog.passed = 12u;
+        UiComposeProgress(&frame, &prog);
+        for (size_t b = used; b < sizeof(f->pixels); ++b) {
+            if (f->pixels[b] != 0xA5) {
+                ++simple_spilled;
+                break;
+            }
+        }
+        if (CountLitIn(&frame, 0, 0, w, h) < 50u) {
+            ++simple_empty;
+        }
+    }
+
+    // 4. Direct 16-bit BGR555 rendering (GBA 240x160 zero-RAM VRAM path)
+    const size_t bgr_bytes = 240u * 160u * 2u;
+    memset(f->pixels, 0, bgr_bytes);
+    memset(f->pixels + bgr_bytes, 0xA5, 4096u);
+    const UiFrame bgr = { f->pixels, 240u, 160u, 240u * 2u };
+    const UiSplashInfo gba_splash = { "1.32.0", "test", "GBA", NULL };
+    UiSetPixelFormat(UI_PIXEL_BGR555);
+    UiComposeSplash(&bgr, &gba_splash, 750u);
+    UiSetPixelFormat(UI_PIXEL_RGBA8);
+    bool bgr_spilled = false;
+    for (size_t b = bgr_bytes; b < bgr_bytes + 4096u; ++b) {
+        if (f->pixels[b] != 0xA5) {
+            bgr_spilled = true;
+            break;
+        }
+    }
+    uint32_t bgr_nonzero = 0u;
+    for (size_t p = 0; p < 240u * 160u; ++p) {
+        uint16_t word = 0u;
+        memcpy(&word, f->pixels + p * 2u, sizeof(word));
+        if ((word & 0x8000u) != 0u) {
+            ++bgr_nonzero;
+        }
+    }
+
+    // 5. Launcher navigation (D-pad, touch tap, mode application) in both Full and Simple tiers
+    const UiLaunchInfo nav_info = { "Amberlith 1.32.0", "PS3", true, true, false };
+    const RunMode base_mode = ModeFromText(NULL);
+    UiLaunchState st = UiLauncherOpen(&base_mode, &nav_info);
+    const bool starts_bench = st.cursor == UI_LAUNCH_BENCHMARKS && !st.decided;
+    st = UiLauncherStep(st, UI_LAUNCHER_LEFT, UI_SETTLING_FRAMES, &nav_info);
+    const bool moved_costs = st.cursor == UI_LAUNCH_COSTS && !st.decided;
+    const UiRect both_rect = UiLauncherCardRect(400u, 240u, UI_LAUNCH_BOTH, &nav_info);
+    const UiTap both_tap = { both_rect.x + 4u, both_rect.y + 4u, both_rect.x + 4u,
+                             both_rect.y + 4u };
+    st = UiLauncherTap(st, &both_tap, 400u, 240u, &nav_info);
+    const bool tapped_focus = st.cursor == UI_LAUNCH_BOTH && !st.decided;
+    st = UiLauncherTap(st, &both_tap, 400u, 240u, &nav_info);
+    const bool tapped_decided = st.decided && st.chosen == UI_LAUNCH_BOTH;
+    const RunMode m_costs = UiLauncherApplyMode(UI_LAUNCH_COSTS, base_mode);
+    const RunMode m_both = UiLauncherApplyMode(UI_LAUNCH_BOTH, base_mode);
+    const RunMode m_bench = UiLauncherApplyMode(UI_LAUNCH_BENCHMARKS, m_costs);
+    const bool modes_ok = m_costs.cost_only && !m_costs.cost_both && !m_both.cost_only &&
+                          m_both.cost_both && !m_bench.cost_only && !m_bench.cost_both;
+
+    // Simple-tier touch on Results overview opens the selected group cleanly
+    UiState rstate = UiStart(&f->run);
+    const uint32_t s_rows = (240u - 18u - 24u) / 18u;
+    const uint32_t s_first = UiListFirst(rstate.group, f->run.group_count, s_rows);
+    const uint32_t s_y = 24u + (rstate.group - s_first) * 18u + 4u;
+    const UiTap simple_tap = { 20u, s_y, 20u, s_y };
+    rstate = UiTapStep(rstate, &simple_tap, &f->run, 320u, 240u);
+    const bool simple_touch_ok = rstate.level == UI_LEVEL_GROUP;
+
+    CHECK_TRUE(SUITE,
+               "the unified bootsplash, launch chooser and Simple tier render cleanly across "
+               "every target size from 240x160 to 1280x720",
+               CHECK_NONE,
+               tiers_ok && splash_spilled == 0u && splash_empty == 0u && splash_same == 0u &&
+                   launcher_spilled == 0u && launcher_empty == 0u && launcher_same == 0u &&
+                   cards_bad == 0u && simple_spilled == 0u && simple_empty == 0u && !bgr_spilled &&
+                   bgr_nonzero == 240u * 160u && starts_bench && moved_costs && tapped_focus &&
+                   tapped_decided && modes_ok && simple_touch_ok,
+               "tiers %d; splash spill %u empty %u same %u; launcher spill %u empty %u same %u "
+               "cards %u; simple spill %u empty %u; bgr spill %d px %u; nav %d/%d/%d/%d modes %d "
+               "touch %d",
+               (int)tiers_ok, (unsigned)splash_spilled, (unsigned)splash_empty,
+               (unsigned)splash_same, (unsigned)launcher_spilled, (unsigned)launcher_empty,
+               (unsigned)launcher_same, (unsigned)cards_bad, (unsigned)simple_spilled,
+               (unsigned)simple_empty, (int)bgr_spilled, (unsigned)bgr_nonzero, (int)starts_bench,
+               (int)moved_costs, (int)tapped_focus, (int)tapped_decided, (int)modes_ok,
+               (int)simple_touch_ok);
+}
+
 void RunSupportScreens(void) {
     Fixture *const f = (Fixture *)calloc(1, sizeof(Fixture));
     if (f == NULL) {
@@ -3099,5 +3310,6 @@ void RunSupportScreens(void) {
     CheckResumeScreen(f);
     CheckProgress(f);
     CheckCrashed(f);
+    CheckUnifiedTiersAndSplash(f);
     free(f);
 }

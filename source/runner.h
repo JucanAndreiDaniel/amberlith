@@ -57,6 +57,9 @@ typedef struct {
     /// each, which a case's work is spread over (cores.h); nought for a frontend that spreads
     /// nothing yet, whose cases run on the threads they always had.
     uint32_t cores;
+    /// Optional predicate selecting hardware cost probe steps for clean-room `costonly` and
+    /// `costboth` runs; NULL uses the declarative default (MODE_FAMILY_PACE steps).
+    bool (*is_cost_step)(const RunnerStep *step);
 } RunnerFrontend;
 
 #define RUNNER_ROOT_MAX 160u
@@ -149,6 +152,31 @@ typedef void (*RunnerProgress)(uint32_t number, const char *name, bool timed);
 /// is cancelled (ReportCancel), the step under way runs to its end and every step after it is
 /// left out, which the report says in one note.
 void RunnerSteps(Runner *runner, uint32_t families, bool timing, RunnerProgress progress);
+
+/// Whether @p step is a hardware cost probe step on @p frontend. Never true for judge/always
+/// steps (family 0), audio, music, or demos.
+bool RunnerStepIsCost(const RunnerFrontend *frontend, const RunnerStep *step);
+
+/// Whether @p frontend has at least one hardware cost probe step.
+bool RunnerHasCostSteps(const RunnerFrontend *frontend);
+
+/// How many steps @p frontend runs for @p mode and @p families.
+uint32_t RunnerCountSteps(const RunnerFrontend *frontend, const RunMode *mode, uint32_t families);
+
+/// How many non-cost steps @p frontend runs for @p families (Phase 2 of `costboth`).
+uint32_t RunnerCountNonCostSteps(const RunnerFrontend *frontend, uint32_t families);
+
+/// Runs ONLY hardware cost probe steps in clean-room isolation (skipping selfcheck, support,
+/// reference, audio, demos, and all non-cost suites) with no progress redraw callback.
+void RunnerStepsCostOnly(Runner *runner, bool timing);
+
+/// Runs steps according to @p mode:
+/// - `cost_only`: clean-room cost probes only (screen quiet, no progress callback);
+/// - `cost_both`: clean-room cost probes first (cold and quiet), then @p before_benchmarks if
+///   non-NULL, then the non-cost conformance and benchmark steps with @p progress;
+/// - otherwise: RunnerSteps with @p families and @p progress.
+void RunnerStepsForMode(Runner *runner, const RunMode *mode, uint32_t families, bool timing,
+                        RunnerProgress progress, void (*before_benchmarks)(void));
 
 /// After the steps: the notes a run ends on, the baseline's lines, the summary; the report and the
 /// journal closed, and `AMBERLITH DONE` with the counts on the log.

@@ -70,6 +70,11 @@ static const RunnerStep STEPS[] = {
 static struct {
     RunnerFrontend frontend;
     Runner runner;
+    char heading[96];
+    uint32_t benchmark_steps;
+    bool benchmark_quick;
+    bool benchmark_detailed;
+    bool benchmark_progress;
 } g_frontend_ps3 = {
     .frontend = {
         .root = PS3_ROOT,
@@ -83,8 +88,18 @@ static struct {
         .asked = 0u,
         // The PPU's two hardware threads, which lv2 runs a program's threads on at once
         .cores = 2u,
+        .is_cost_step = IsCellCostStep,
     },
 };
+
+static void Ps3StartBenchmarkProgress(void) {
+    if (g_frontend_ps3.benchmark_progress) {
+        ScreensProgressBegin(Ps3Screen(), g_frontend_ps3.heading,
+                             g_frontend_ps3.runner.run_directory, g_frontend_ps3.benchmark_steps,
+                             g_frontend_ps3.benchmark_quick, g_frontend_ps3.benchmark_detailed);
+        (void)ReportSetWatcher(ScreensProgressWatch);
+    }
+}
 
 /// The main thread's stack the process parameters ask lv2 for, in bytes, as lv2 reads them: the
 /// most it gives, which the judge's journal and launch cases need for the records they keep on it,
@@ -142,8 +157,9 @@ int main(void) {
     const RunMode from_file = RunnerModeFromFile(runner->mode_path);
     RunnerPlan(runner, &from_file);
     RunMode mode = RunnerModeAtStart(runner, &from_file);
-    static char heading[96];
-    snprintf(heading, sizeof(heading), "Amberlith %s (%s)", AMBERLITH_VERSION, AMBERLITH_BUILD);
+    snprintf(g_frontend_ps3.heading, sizeof(g_frontend_ps3.heading), "Amberlith %s (%s)",
+             AMBERLITH_VERSION, AMBERLITH_BUILD);
+    const char *const heading = g_frontend_ps3.heading;
     const ScreenBackend *const screen = Ps3Screen();
     const uint32_t present = g_frontend_ps3.frontend.present;
     // A person in front of a detailed run chooses whether to go on with the run left in the
@@ -157,16 +173,28 @@ int main(void) {
     RunnerOpen(runner, &mode);
     if (runner->plan.start == JOURNAL_FRESH) {
         const RunMode asked = mode;
-        if (mode.detailed) {
-            // Shown whatever the families: the PS3 has none of the screen's rows, and the screen
-            // is where a person sees what is about to run and may make it quick.
-            static UiStartInfo info;
-            ScreensStartInfo(&info, heading, present, false, false);
-            info.no_browser = true;
-            UiStartState chosen;
-            if (ScreensStart(screen, &info, UiStartOpen(&asked, present), &chosen)) {
-                mode = UiStartMode(&chosen, asked, present);
-                ScreensSaveMode(runner->mode_path, &mode);
+        if (ModeShowsBootsplash(&mode)) {
+            const UiSplashInfo splash = { AMBERLITH_VERSION, AMBERLITH_BUILD, "PS3", nullptr };
+            (void)ScreensSplash(screen, &splash);
+        }
+        if (ModeShowsLauncher(&mode)) {
+            const UiLaunchInfo linfo = { heading, "PS3",
+                                         RunnerHasCostSteps(&g_frontend_ps3.frontend), true,
+                                         false };
+            UiLaunchState lchosen = { 0 };
+            if (ScreensLauncher(screen, &linfo, UiLauncherOpen(&asked, &linfo), &lchosen)) {
+                if (lchosen.chosen == UI_LAUNCH_CONFIGURE) {
+                    static UiStartInfo info;
+                    ScreensStartInfo(&info, heading, present, false, false);
+                    info.no_browser = true;
+                    UiStartState chosen = { 0 };
+                    if (ScreensStart(screen, &info, UiStartOpen(&asked, present), &chosen)) {
+                        mode = UiStartMode(&chosen, asked, present);
+                        ScreensSaveMode(runner->mode_path, &mode);
+                    }
+                } else {
+                    mode = UiLauncherApplyMode(lchosen.chosen, asked);
+                }
             }
         }
         RunnerBeginJournal(runner, &asked, &mode);
@@ -185,25 +213,30 @@ int main(void) {
     const bool timing = !mode.no_timing;
     Ps3CellCostConfigure(runner->run_directory, timing);
     const bool pace_only = mode.quick && !mode.all && mode.families_named == MODE_FAMILY_PACE;
-    // The running screen, counted over every step the run has, done ones included, so a launch
-    // that goes on says how far the whole run is. A quick run opens no screen and draws nothing.
-    uint32_t steps = 0;
-    for (size_t i = 0; i < sizeof(STEPS) / sizeof(STEPS[0]); ++i) {
-        if (pace_only) {
-            steps += IsCellCostStep(&STEPS[i]) ? 1u : 0u;
-        } else {
-            steps += STEPS[i].family == 0u || (families & STEPS[i].family) != 0u ? 1u : 0u;
+    if (pace_only && !mode.cost_both) {
+        mode.cost_only = true;
+    }
+    const uint32_t steps = RunnerCountSteps(&g_frontend_ps3.frontend, &mode, families);
+    g_frontend_ps3.benchmark_steps =
+        mode.cost_both ? RunnerCountNonCostSteps(&g_frontend_ps3.frontend, families) : steps;
+    g_frontend_ps3.benchmark_quick = !mode.detailed;
+    g_frontend_ps3.benchmark_detailed = mode.detailed;
+    g_frontend_ps3.benchmark_progress = !mode.no_progress;
+    if (mode.cost_only || mode.cost_both) {
+        // Quiesce the display completely during clean-room cellcost measurement (no keeper thread
+        // or redraw loop competing with PPU/SPU/RSX timers and bandwidth).
+        if (mode.detailed) {
+            (void)ScreensShowCostQuiet(screen, heading, "PS3");
         }
-    }
-    if (!mode.no_progress) {
-        ScreensProgressBegin(screen, heading, runner->run_directory, steps, !mode.detailed,
-                             mode.detailed);
-        (void)ReportSetWatcher(ScreensProgressWatch);
-    }
-    if (pace_only) {
-        RunnerStepsWhere(runner, IsCellCostStep, timing, ScreensProgressStep);
+        RunnerStepsForMode(runner, &mode, families, timing, ScreensProgressStep,
+                           Ps3StartBenchmarkProgress);
     } else {
-        RunnerSteps(runner, families, timing, ScreensProgressStep);
+        if (!mode.no_progress) {
+            ScreensProgressBegin(screen, heading, runner->run_directory, steps, !mode.detailed,
+                                 mode.detailed);
+            (void)ReportSetWatcher(ScreensProgressWatch);
+        }
+        RunnerStepsForMode(runner, &mode, families, timing, ScreensProgressStep, nullptr);
     }
     (void)ReportSetWatcher(nullptr);
     ScreensProgressEnd();
