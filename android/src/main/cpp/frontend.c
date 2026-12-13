@@ -18,6 +18,7 @@
 #include "platform.h"
 #include "report.h"
 #include "runner.h"
+#include "soccost.h"
 #include "tests/tests.h"
 
 extern void AndroidSetLogSink(void (*sink)(const char *line, size_t length));
@@ -29,7 +30,10 @@ static struct {
     jmethodID on_log;
     pthread_t thread;
     bool active;
+    float display_refresh_hz;
 } g_frontend;
+
+static Runner g_runner;
 
 static void ForwardLogLine(const char *line, size_t length) {
     (void)length;
@@ -100,6 +104,10 @@ static void RunAdreno(void) {
 static void RunMali(void) {
     RunJava("mali");
 }
+static void RunSocCost(void) {
+    AndroidSocCostSetContext(g_runner.run_directory, g_frontend.display_refresh_hz);
+    RunAndroidSocCost();
+}
 
 static void RunSupportSteps(void) {
     RunSupport();
@@ -124,17 +132,23 @@ static const RunnerStep STEPS[] = {
     { "jni", RunJni, MODE_FAMILY_JNI, false, true },
     { "framework", RunFramework, MODE_FAMILY_FRAMEWORK, false, true },
     { "resources", RunResources, MODE_FAMILY_FRAMEWORK, false, true },
+    { "soccost", RunSocCost, MODE_FAMILY_PACE, false, true },
 };
 
 #define ANDROID_FAMILIES                                                                          \
     ((uint32_t)(MODE_FAMILY_LIBC | MODE_FAMILY_GRAPHICS | MODE_FAMILY_NET | MODE_FAMILY_JNI |      \
-                MODE_FAMILY_FRAMEWORK))
+                MODE_FAMILY_FRAMEWORK | MODE_FAMILY_PACE))
 
 static bool IsGpuProbeStep(const RunnerStep *step) {
     return strcmp(step->name, "adreno") == 0 || strcmp(step->name, "mali") == 0;
 }
 
-// Every family runs when the file names none: none of them needs a person, a server or sound.
+static bool IsCostProbeStep(const RunnerStep *step) {
+    return strcmp(step->name, "adreno") == 0 || strcmp(step->name, "mali") == 0 ||
+           strcmp(step->name, "soccost") == 0;
+}
+
+// Every non-pace family runs when the file names none; pace (soccost) runs when asked or via cost mode.
 static RunnerFrontend g_android = {
     .version = AMBERLITH_VERSION,
     .build = AMBERLITH_BUILD,
@@ -142,11 +156,9 @@ static RunnerFrontend g_android = {
     .steps = STEPS,
     .step_count = sizeof(STEPS) / sizeof(STEPS[0]),
     .present = ANDROID_FAMILIES,
-    .asked = 0u,
-    .is_cost_step = IsGpuProbeStep,
+    .asked = MODE_FAMILY_PACE,
+    .is_cost_step = IsCostProbeStep,
 };
-
-static Runner g_runner;
 
 static void ReportTier(const char *word, CheckTier *tier) {
     static const struct {
@@ -273,6 +285,37 @@ JNIEXPORT jint JNICALL Java_org_scarletnx_amberlith_Engine_nativeRunGpuProbe(JNI
     NoteDevice(device_chars);
     (*env)->ReleaseStringUTFChars(env, device, device_chars);
     RunnerStepsWhere(&g_runner, IsGpuProbeStep, false, NULL);
+    RunnerFinish(&g_runner, &mode, false);
+    g_frontend.active = false;
+    AndroidSetLogSink(NULL);
+    return (jint)ReportFailed();
+}
+
+JNIEXPORT void JNICALL Java_org_scarletnx_amberlith_Engine_nativeSetDisplayRefreshHz(
+    JNIEnv *env, jclass engine, jfloat refresh_hz) {
+    (void)env;
+    (void)engine;
+    g_frontend.display_refresh_hz = (float)refresh_hz;
+}
+
+JNIEXPORT jint JNICALL Java_org_scarletnx_amberlith_Engine_nativeRunCostProbe(JNIEnv *env,
+                                                                              jclass engine,
+                                                                              jstring root,
+                                                                              jstring tmp,
+                                                                              jstring device) {
+    static char root_path[RUNNER_ROOT_MAX + 1u];
+    if (!InitFrontend(env, engine, root, tmp, root_path, sizeof(root_path))) {
+        return -1;
+    }
+
+    const RunMode mode = ModeFromText("quick graphics pace costonly label=cost-probe nojournal");
+    RunnerPlan(&g_runner, &mode);
+    RunnerOpen(&g_runner, &mode);
+    RunnerApplyMode(&g_runner, &mode);
+    const char *const device_chars = (*env)->GetStringUTFChars(env, device, NULL);
+    NoteDevice(device_chars);
+    (*env)->ReleaseStringUTFChars(env, device, device_chars);
+    RunnerStepsWhere(&g_runner, IsCostProbeStep, false, NULL);
     RunnerFinish(&g_runner, &mode, false);
     g_frontend.active = false;
     AndroidSetLogSink(NULL);

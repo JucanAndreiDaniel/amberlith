@@ -26,11 +26,11 @@ extern "C" {
 ///     and `defcontend` shared-bus bandwidths, with zero personal paths, serials, MACs, or IPs.
 
 #define COST_SAMPLES_MAX 5u
-#define COST_METRICS_MAX 32u
-#define COST_RATES_MAX 24u
-#define COST_PROPS_MAX 32u
-#define COST_APICALLS_MAX 24u
-#define COST_CONTENDS_MAX 16u
+#define COST_METRICS_MAX 128u
+#define COST_RATES_MAX 48u
+#define COST_PROPS_MAX 96u
+#define COST_APICALLS_MAX 48u
+#define COST_CONTENDS_MAX 24u
 
 typedef enum {
     COST_TARGET_CELL = 0,

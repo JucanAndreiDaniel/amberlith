@@ -306,7 +306,7 @@ def extract_manifest_metrics(objects, manifest_by_id, manifest_by_ok):
     for obj in objects:
         if obj.get("type") != "metric":
             continue
-        if obj.get("suite") == "cellcost":
+        if obj.get("suite") in ("cellcost", "soccost"):
             continue
         metrics.append(clean_metric_record(obj))
         dom = sanitise_text(obj.get("domain", "peripheral"))
@@ -454,6 +454,272 @@ def extract_cell_profile(objects, version, manifest_schema=None):
         "xspe_cost_props": props,
         "xspe_api_calls": [],
         "xspe_contend_resources": [],
+    }
+
+
+def extract_android_soccost_profile(objects, version, manifest_schema=None, manifest_by_id=None):
+    """Extracts universal Android all-subsystems calibration from `soccost` records (zero PII)."""
+    metrics = [
+        obj for obj in objects if obj.get("type") == "metric" and obj.get("suite") == "soccost"
+    ]
+    if not metrics:
+        return None
+
+    manifest_by_id = manifest_by_id or {}
+    slug = "android-soc"
+    hw_model = "Android SoC"
+    driver = "android"
+    timebase_hz = 0
+    cpu_cores = 0
+    gpu_model = "vk-gpu"
+    cluster_order = []
+    cluster_info = {}
+
+    for obj in objects:
+        if obj.get("type") != "note":
+            continue
+        txt = obj.get("text", "")
+        if txt.startswith("hardware.profile:"):
+            m_slug = re.search(r"slug=([^;]+)", txt)
+            m_hw = re.search(r"model=([^;]+)", txt)
+            m_drv = re.search(r"driver=([^;]+)", txt)
+            m_tb = re.search(r"timebase_hz=(\d+)", txt)
+            m_cc = re.search(r"cpu_cores=(\d+)", txt)
+            if m_slug:
+                slug = sanitise_slug(m_slug.group(1), slug)
+            if m_hw:
+                hw_model = sanitise_text(m_hw.group(1))
+            if m_drv:
+                driver = sanitise_text(m_drv.group(1))
+            if m_tb:
+                timebase_hz = int(m_tb.group(1))
+            if m_cc:
+                cpu_cores = int(m_cc.group(1))
+        elif txt.startswith("soccost.topology:"):
+            m_tb = re.search(r"cntfrq_hz=(\d+)", txt)
+            m_cc = re.search(r"cpus=(\d+)", txt)
+            if m_tb and timebase_hz == 0:
+                timebase_hz = int(m_tb.group(1))
+            if m_cc and cpu_cores == 0:
+                cpu_cores = int(m_cc.group(1))
+            for cm in re.finditer(r";\s*([a-z0-9]+)=(\d+)x@(\d+)MHz", txt):
+                cname, ccnt, cmhz = cm.group(1), int(cm.group(2)), int(cm.group(3))
+                if cname not in cluster_info:
+                    cluster_order.append(cname)
+                cluster_info[cname] = (ccnt, cmhz)
+        elif txt.startswith("adreno."):
+            gpu_model = "adreno"
+        elif txt.startswith("mali.") and gpu_model == "vk-gpu":
+            gpu_model = "mali"
+
+    if "adreno" in hw_model.lower() or "kgsl" in driver.lower():
+        gpu_model = "adreno"
+    elif "mali" in hw_model.lower():
+        gpu_model = "mali"
+
+    primary_cluster = cluster_order[-1] if cluster_order else "big"
+    props = []
+    rates = {}
+    api_calls = []
+    contends = []
+    domains = set()
+
+    if timebase_hz > 0:
+        props.append({"model": "a64", "prop": ":cntfrq-hz", "value": timebase_hz})
+    for cname in cluster_order:
+        ccnt, cmhz = cluster_info[cname]
+        if ccnt > 0:
+            props.append({"model": f"a64-{cname}", "prop": ":cores", "value": ccnt})
+        if cmhz > 0:
+            props.append({"model": f"a64-{cname}", "prop": ":clock-mhz", "value": cmhz})
+        if cname == primary_cluster:
+            if cpu_cores > 0:
+                props.append({"model": "a64", "prop": ":cores", "value": cpu_cores})
+            if cmhz > 0:
+                props.append({"model": "a64", "prop": ":clock-mhz", "value": cmhz})
+
+    peak_ram_read = 0.0
+    peak_ram_write = 0.0
+    peak_ram_copy = 0.0
+    gpu_ok = False
+
+    cpu_ps_map = {
+        "alu_lat": ":alu-lat-ps",
+        "alu_tput": ":alu-tput-ps",
+        "bitfield_lat": ":bitfield-lat-ps",
+        "mul_lat": ":mul-lat-ps",
+        "udiv_lat": ":udiv-lat-ps",
+        "sdiv_lat": ":sdiv-lat-ps",
+        "branch_mispredict": ":branch-mispredict-ps",
+        "neon_add_lat": ":neon-add-lat-ps",
+        "neon_fmla_lat": ":neon-fmla-lat-ps",
+        "neon_fmla_tput": ":neon-fmla-tput-ps",
+        "neon_tbl_lat": ":neon-tbl-lat-ps",
+        "cas_uncontended": ":cas-lat-ps",
+    }
+
+    clean_metrics = []
+    for m in metrics:
+        clean_metrics.append(clean_metric_record(m))
+        dom = sanitise_text(m.get("domain", "peripheral"))
+        if dom:
+            domains.add(dom)
+        if not m.get("ok", True):
+            continue
+
+        name = str(m.get("metric", ""))
+        med = float(m.get("median", 0.0))
+        mbps = float(m.get("mbps", 0.0) or 0.0)
+        p99 = metric_p99_ns(m)
+        mid = m.get("manifest_id")
+        if mid and mid in manifest_by_id:
+            apply_manifest_probe_mapping(m, manifest_by_id[mid], props, rates, api_calls, contends)
+
+        if name == "cntvct_read_ns" and med > 0.0:
+            props.append({"model": "a64", "prop": ":cntvct-read-ps", "value": round_pos(med * 1000.0)})
+        elif name == "clock_gettime_ns" and med > 0.0:
+            props.append({"model": "a64", "prop": ":clock-gettime-ns", "value": round_pos(med)})
+        elif name.startswith("cpu_bounce_intra_"):
+            cname = name.removeprefix("cpu_bounce_intra_")
+            props.append({"model": f"a64-{cname}", "prop": ":intra-cluster-bounce-ns", "value": round_pos(med)})
+            if cname == primary_cluster:
+                props.append({"model": "a64", "prop": ":cross-core-bounce-ns", "value": round_pos(med)})
+        elif name == "cpu_bounce_cross_cluster":
+            props.append({"model": "a64", "prop": ":cross-cluster-bounce-ns", "value": round_pos(med)})
+        elif name.startswith("cpu_"):
+            rest = name.removeprefix("cpu_")
+            for cname in cluster_order or ["big", "mid", "little", "cpu"]:
+                prefix = f"{cname}_"
+                if rest.startswith(prefix):
+                    metric_key = rest[len(prefix) :]
+                    if metric_key in cpu_ps_map and med > 0.0:
+                        val = round_pos(med * 1000.0)
+                        props.append({"model": f"a64-{cname}", "prop": cpu_ps_map[metric_key], "value": val})
+                        if cname == primary_cluster and metric_key not in ("bitfield_lat", "neon_fmla_tput"):
+                            props.append({"model": "a64", "prop": cpu_ps_map[metric_key], "value": val})
+                    elif metric_key == "neon_ld1_st1_l1" and mbps > 0.0:
+                        props.append({"model": f"a64-{cname}", "prop": ":neon-l1-bw-mbps", "value": round_pos(mbps)})
+                    break
+        elif name.startswith("mem_"):
+            rest = name.removeprefix("mem_")
+            for cname in cluster_order or ["big", "mid", "little", "cpu"]:
+                prefix = f"{cname}_"
+                if rest.startswith(prefix):
+                    mkey = rest[len(prefix) :]
+                    if mkey == "l1_16k_lat":
+                        props.append({"model": f"a64-{cname}", "prop": ":l1-hit-ps", "value": round_pos(med * 1000.0)})
+                        if cname == primary_cluster:
+                            props.append({"model": "a64", "prop": ":l1-hit-ps", "value": round_pos(med * 1000.0)})
+                    elif mkey == "l2_256k_lat":
+                        props.append({"model": f"a64-{cname}", "prop": ":l2-256k-ps", "value": round_pos(med * 1000.0)})
+                        if cname == primary_cluster:
+                            props.append({"model": "a64", "prop": ":l2-hit-ps", "value": round_pos(med * 1000.0)})
+                    elif mkey == "l2_512k_lat":
+                        props.append({"model": f"a64-{cname}", "prop": ":l2-512k-ps", "value": round_pos(med * 1000.0)})
+                    elif mkey == "llc_2m_lat":
+                        props.append({"model": f"a64-{cname}", "prop": ":llc-2m-ns", "value": round_pos(med)})
+                    elif mkey == "ram_32m_lat":
+                        props.append({"model": f"a64-{cname}", "prop": ":ram-miss-ns", "value": round_pos(med)})
+                        if cname == primary_cluster:
+                            props.append({"model": "a64", "prop": ":ram-miss-ns", "value": round_pos(med)})
+                    elif mkey == "ram_read_16m" and mbps > 0.0:
+                        props.append({"model": f"a64-{cname}", "prop": ":ram-read-mbps", "value": round_pos(mbps)})
+                        if cname == primary_cluster:
+                            props.append({"model": "a64", "prop": ":ram-read-mbps", "value": round_pos(mbps)})
+                        peak_ram_read = max(peak_ram_read, mbps)
+                    elif mkey == "ram_write_16m" and mbps > 0.0:
+                        props.append({"model": f"a64-{cname}", "prop": ":ram-write-mbps", "value": round_pos(mbps)})
+                        if cname == primary_cluster:
+                            props.append({"model": "a64", "prop": ":ram-write-mbps", "value": round_pos(mbps)})
+                        peak_ram_write = max(peak_ram_write, mbps)
+                    elif mkey == "ram_copy_8m" and mbps > 0.0:
+                        props.append({"model": f"a64-{cname}", "prop": ":ram-copy-mbps", "value": round_pos(mbps)})
+                        if cname == primary_cluster:
+                            props.append({"model": "a64", "prop": ":ram-copy-mbps", "value": round_pos(mbps)})
+                        peak_ram_copy = max(peak_ram_copy, mbps)
+                    break
+        elif name == "kgsl_gpu_command_submit":
+            gpu_ok = True
+            props.append({"model": "adreno", "prop": ":kgsl-submit-ns", "value": round_pos(med)})
+            api_calls.append({"api": "adreno", "command": "IOCTL_KGSL_GPU_COMMAND", "kind": "issue", "cpu_ns": round_pos(med), "p99_ns": p99})
+            rates["(:submit :handle)"] = round_pos(med) * 1000000
+        elif name == "kgsl_wait_timestamp":
+            gpu_ok = True
+            props.append({"model": "adreno", "prop": ":kgsl-wait-ns", "value": round_pos(med)})
+            api_calls.append({"api": "adreno", "command": "IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID", "kind": "sync", "cpu_ns": round_pos(med), "p99_ns": p99})
+            rates["(:gpu :wait)"] = round_pos(med) * 1000000
+        elif name == "vk_null_submit_wait":
+            gpu_ok = True
+            props.append({"model": gpu_model, "prop": ":vk-submit-wait-ns", "value": round_pos(med)})
+            api_calls.append({"api": "vulkan", "command": "vkQueueSubmit+wait", "kind": "sync", "cpu_ns": round_pos(med), "p99_ns": p99})
+            rates["(:gpu :submit)"] = round_pos(med) * 1000000
+        elif name == "vk_compute_dispatch_rt":
+            gpu_ok = True
+            props.append({"model": gpu_model, "prop": ":vk-compute-dispatch-ns", "value": round_pos(med)})
+            api_calls.append({"api": "vulkan", "command": "vkCmdDispatch+wait", "kind": "work", "cpu_ns": round_pos(med), "p99_ns": p99})
+            rates["(:gpu :compute-dispatch)"] = round_pos(med) * 1000000
+        elif name == "vk_upload_1m" and mbps > 0.0:
+            gpu_ok = True
+            props.append({"model": gpu_model, "prop": ":vk-upload-1m-mbps", "value": round_pos(mbps)})
+            rates["(:cpu :upload :gpu)"] = mbps_to_fs_per_byte(mbps)
+        elif name == "vk_readback_1m" and mbps > 0.0:
+            gpu_ok = True
+            props.append({"model": gpu_model, "prop": ":vk-readback-1m-mbps", "value": round_pos(mbps)})
+            rates["(:gpu :readback :cpu)"] = mbps_to_fs_per_byte(mbps)
+        elif name == "vk_gpu_copy_1m" and mbps > 0.0:
+            gpu_ok = True
+            props.append({"model": gpu_model, "prop": ":vk-copy-1m-mbps", "value": round_pos(mbps)})
+            rates["(:gpu :copy :vram)"] = mbps_to_fs_per_byte(mbps)
+        elif name == "vk_gpu_fill_1m" and mbps > 0.0:
+            gpu_ok = True
+            props.append({"model": gpu_model, "prop": ":vk-fill-1m-mbps", "value": round_pos(mbps)})
+            rates["(:gpu :fill :vram)"] = mbps_to_fs_per_byte(mbps)
+        elif name.startswith("nnapi_accel_") and name.endswith("_add_64k"):
+            props.append({"model": "hexagon-cdsp", "prop": ":nnapi-add-ns", "value": round_pos(med)})
+            api_calls.append({"api": "nnapi", "command": "ANeuralNetworksExecution_compute_add", "kind": "work", "cpu_ns": round_pos(med), "p99_ns": p99})
+        elif name.startswith("nnapi_accel_") and name.endswith("_gemm_64x64"):
+            props.append({"model": "hexagon-cdsp", "prop": ":nnapi-gemm-ns", "value": round_pos(med)})
+            api_calls.append({"api": "nnapi", "command": "ANeuralNetworksExecution_compute_gemm", "kind": "work", "cpu_ns": round_pos(med), "p99_ns": p99})
+        elif name == "storage_seq_write_1m_fsync" and mbps > 0.0:
+            rates["(:storage :seq-write)"] = mbps_to_fs_per_byte(mbps)
+        elif name == "storage_seq_read_1m" and mbps > 0.0:
+            rates["(:storage :seq-read)"] = mbps_to_fs_per_byte(mbps)
+        elif name == "storage_rand_read_4k" and med > 0.0:
+            api_calls.append({"api": "storage", "command": "rand_read_4k", "kind": "sync", "cpu_ns": round_pos(med), "p99_ns": p99})
+        elif name == "os_mmap_fault_4k" and med > 0.0:
+            api_calls.append({"api": "android", "command": "mmap_fault_4k", "kind": "sync", "cpu_ns": round_pos(med), "p99_ns": p99})
+        elif name == "display_refresh_hz" and med > 0.0:
+            props.append({"model": "android-surface", "prop": ":refresh-hz", "value": round_pos(med)})
+        elif name == "display_vsync_period_ns" and med > 0.0:
+            props.append({"model": "android-surface", "prop": ":vsync-period-ns", "value": round_pos(med)})
+        elif name == "audio_aaudio_burst_ns" and med > 0.0:
+            props.append({"model": "android-audio", "prop": ":burst-ns", "value": round_pos(med)})
+
+    if peak_ram_read > 0.0:
+        rates["(:cpu :read :lpddr)"] = mbps_to_fs_per_byte(peak_ram_read)
+        contends.append({"model": "soc-bus", "resource": "lpddr", "mbps": round_pos(peak_ram_read), "efficiency_permille": 850})
+    if peak_ram_write > 0.0:
+        rates["(:cpu :write :lpddr)"] = mbps_to_fs_per_byte(peak_ram_write)
+    if peak_ram_copy > 0.0:
+        rates["(:cpu :copy :lpddr)"] = mbps_to_fs_per_byte(peak_ram_copy)
+
+    return {
+        "schema": "amberlith-cost-profile-v1",
+        "manifest_schema": manifest_schema or "xspe-cost-manifest-v1",
+        "target": "android",
+        "slug": slug,
+        "hardware_model": hw_model,
+        "driver": driver,
+        "amberlith_version": version,
+        "timebase_hz": timebase_hz,
+        "cpu_cores": cpu_cores,
+        "gpu_ok": gpu_ok,
+        "domains": sorted(domains),
+        "metrics": clean_metrics,
+        "bufplan_rates_fs": rates,
+        "xspe_cost_props": props,
+        "xspe_api_calls": api_calls,
+        "xspe_contend_resources": contends,
     }
 
 
@@ -737,6 +1003,13 @@ def export_report(text, slug_override=None, manifest_path=None):
             profile["slug"] = sanitise_slug(slug_override, profile["slug"])
         lisp = render_cell_or_host_lisp(profile)
         return profile["slug"], profile, lisp
+
+    soc_profile = extract_android_soccost_profile(objects, version, manifest_schema, manifest_by_id)
+    if soc_profile is not None:
+        merge_peripheral_overlays(soc_profile, p_metrics, p_props, p_rates, p_apis, p_contends, p_domains)
+        if slug_override:
+            soc_profile["slug"] = sanitise_slug(slug_override, soc_profile["slug"])
+        return soc_profile["slug"], soc_profile, render_cell_or_host_lisp(soc_profile)
 
     gpu_profile, gpu_lisp = extract_gpu_profile(text, version, manifest_schema)
     if gpu_profile is not None:

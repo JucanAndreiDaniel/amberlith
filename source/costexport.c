@@ -204,7 +204,7 @@ void CostExportEmitMetricLine(const char *suite, const CostMetric *metric) {
     char line[REPORT_LINE_MAX];
     int at = snprintf(line, sizeof(line),
                       "{\"type\":\"metric\",\"suite\":\"%s\",\"domain\":\"%s\",\"metric\":\"%s\","
-                      "\"unit\":\"%s\",\"bytes\":%u,\"ok\":%s,\"median\":%.2f,\"samples\":[",
+                      "\"unit\":\"%s\",\"bytes\":%u,\"ok\":%s,\"median\":%.3f,\"samples\":[",
                       esc_suite, esc_domain, esc_name, esc_unit, (unsigned)metric->bytes,
                       metric->ok ? "true" : "false", metric->median);
     if (at <= 0 || (size_t)at >= sizeof(line)) {
@@ -213,7 +213,7 @@ void CostExportEmitMetricLine(const char *suite, const CostMetric *metric) {
     const uint32_t count =
         metric->sample_count <= COST_SAMPLES_MAX ? metric->sample_count : COST_SAMPLES_MAX;
     for (uint32_t i = 0u; i < count; ++i) {
-        const int wrote = snprintf(line + at, sizeof(line) - (size_t)at, "%s%.2f",
+        const int wrote = snprintf(line + at, sizeof(line) - (size_t)at, "%s%.3f",
                                    i > 0u ? "," : "", metric->samples[i]);
         if (wrote <= 0 || (size_t)(at + wrote) >= sizeof(line)) {
             return;
@@ -322,12 +322,12 @@ bool CostExportWriteJson(const char *path, const CostProfile *profile) {
         fprintf(f, ",\n");
         fprintf(f, "      \"bytes\": %u,\n", (unsigned)m->bytes);
         fprintf(f, "      \"ok\": %s,\n", m->ok ? "true" : "false");
-        fprintf(f, "      \"median\": %.2f,\n", m->median);
+        fprintf(f, "      \"median\": %.3f,\n", m->median);
         fprintf(f, "      \"samples\": [");
         const uint32_t scount =
             m->sample_count <= COST_SAMPLES_MAX ? m->sample_count : COST_SAMPLES_MAX;
         for (uint32_t s = 0u; s < scount; ++s) {
-            fprintf(f, "%s%.2f", s > 0u ? ", " : "", m->samples[s]);
+            fprintf(f, "%s%.3f", s > 0u ? ", " : "", m->samples[s]);
         }
         fprintf(f, "]");
         if (m->mbps > 0.0) {

@@ -19,10 +19,12 @@ import android.os.Environment;
 import android.provider.MediaStore;
 import android.util.Log;
 import android.util.TypedValue;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -141,6 +143,20 @@ public final class ProbeActivity extends Activity {
             + Build.VERSION.SDK_INT + "), ABIs " + Arrays.toString(Build.SUPPORTED_ABIS);
     }
 
+    @SuppressWarnings("deprecation")
+    private float displayRefreshHz() {
+        try {
+            Display d = Build.VERSION.SDK_INT >= 30 ? getDisplay() : null;
+            if (d == null) {
+                WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+                if (wm != null) d = wm.getDefaultDisplay();
+            }
+            return d != null ? d.getRefreshRate() : 0f;
+        } catch (Throwable ignored) {
+            return 0f;
+        }
+    }
+
     /* ---- Headless / automated launch (run-adb.sh, run-scarletnx.sh, adb am start --es mode) ---- */
 
     private void runHeadless(File files, File folder, String words) {
@@ -160,7 +176,8 @@ public final class ProbeActivity extends Activity {
         }
         String probe = folder.getPath();
         boolean fastGpuProbe = words != null && words.trim().equalsIgnoreCase("gpu-probe");
-        if (words != null && !fastGpuProbe) {
+        boolean fastCostProbe = words != null && words.trim().equalsIgnoreCase("cost-probe");
+        if (words != null && !fastGpuProbe && !fastCostProbe) {
             File mode = new File(folder, "mode");
             try {
                 if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException("cannot make " + folder);
@@ -175,12 +192,16 @@ public final class ProbeActivity extends Activity {
                 return;
             }
         }
+        float refreshHz = displayRefreshHz();
         new Thread(() -> {
             try {
+                Engine.setDisplayRefreshHz(refreshHz);
                 String device = deviceDescription();
-                int failed = fastGpuProbe
-                    ? Engine.runGpuProbe(runEnv, probe, getCacheDir().getPath(), device)
-                    : Engine.run(runEnv, probe, getCacheDir().getPath(), device);
+                int failed = fastCostProbe
+                    ? Engine.runCostProbe(runEnv, probe, getCacheDir().getPath(), device)
+                    : (fastGpuProbe
+                        ? Engine.runGpuProbe(runEnv, probe, getCacheDir().getPath(), device)
+                        : Engine.run(runEnv, probe, getCacheDir().getPath(), device));
                 runOnUiThread(() -> status.setText(getString(R.string.done, failed)));
             } catch (Throwable t) {
                 Log.e("amberlith", "the run stopped: " + Outcome.describe(t), t);
@@ -490,6 +511,7 @@ public final class ProbeActivity extends Activity {
                 ? "Phase 1: clean-room hardware cost probes (UI quiet)...\n"
                 : "Starting Benchmarks & Tests...\n");
 
+        float refreshHz = displayRefreshHz();
         new Thread(() -> {
             // In clean-room cost-only mode, buffer log lines without scheduling UI redraws until
             // measurement finishes and flushes report.jsonl.
@@ -497,8 +519,9 @@ public final class ProbeActivity extends Activity {
             int failed = -1;
             Throwable error = null;
             try {
+                Engine.setDisplayRefreshHz(refreshHz);
                 if (costOnly) {
-                    failed = Engine.runGpuProbe(env, amberlithFolder.getPath(), getCacheDir().getPath(),
+                    failed = Engine.runCostProbe(env, amberlithFolder.getPath(), getCacheDir().getPath(),
                         deviceDescription());
                 } else {
                     if (!amberlithFolder.isDirectory() && !amberlithFolder.mkdirs()) {
@@ -563,13 +586,15 @@ public final class ProbeActivity extends Activity {
                     String res = obj.optString("result", "");
                     String detail = obj.optString("detail", "");
                     String reason = obj.optString("reason", "");
-                    boolean isGpuSuite = "adreno".equals(suite) || "mali".equals(suite);
+                    boolean isProbeSuite = "adreno".equals(suite) || "mali".equals(suite) || "soccost".equals(suite);
                     String tag = res.toUpperCase(Locale.ROOT);
                     String extra = "";
                     if ("skip".equals(res) && !detail.isEmpty()) {
                         extra = " (" + (reason.isEmpty() ? "" : reason + ": ") + detail + ")";
                     } else if ("fail".equals(res) && !detail.isEmpty()) {
                         extra = " (" + detail + ")";
+                    } else if ("soccost".equals(suite) && !detail.isEmpty()) {
+                        extra = " — " + detail;
                     }
                     String row = "[" + tag + "] " + suite + ": " + name + extra;
                     synchronized (uiLog) {
@@ -577,23 +602,35 @@ public final class ProbeActivity extends Activity {
                         else if ("fail".equals(res)) ++liveFailed;
                         else if ("skip".equals(res)) ++liveSkipped;
                         else if ("crash".equals(res)) ++liveCrashed;
-                        if (isGpuSuite || !"pass".equals(res)) {
+                        if (isProbeSuite || !"pass".equals(res)) {
                             summaryCases.add(row);
                         }
                     }
-                    if (gpuOnly || isGpuSuite || !"pass".equals(res)) {
+                    if (gpuOnly || isProbeSuite || !"pass".equals(res)) {
                         formatted = row;
+                    }
+                } else if ("metric".equals(type)) {
+                    String mName = obj.optString("metric", "");
+                    String unit = obj.optString("unit", "");
+                    double med = obj.optDouble("median", 0.0);
+                    double mbps = obj.optDouble("mbps", 0.0);
+                    if (gpuOnly) {
+                        formatted = mbps > 0.0 && !"mbps".equals(unit)
+                            ? String.format(Locale.ROOT, "  [METRIC] %s = %.2f %s (%.1f MB/s)", mName, med, unit, mbps)
+                            : String.format(Locale.ROOT, "  [METRIC] %s = %.2f %s", mName, med, unit);
                     }
                 } else if ("note".equals(type)) {
                     String text = obj.optString("text", "");
-                    boolean isGpuNote = text.startsWith("adreno.") || text.startsWith("mali.");
+                    boolean isProbeNote = text.startsWith("adreno.") || text.startsWith("mali.")
+                        || text.startsWith("soccost.") || text.startsWith("soccost:")
+                        || text.startsWith("hardware.profile:");
                     boolean isHeaderNote = text.startsWith("Amberlith ") || text.startsWith("device:");
-                    if (isGpuNote && !text.startsWith("adreno.ahb.probe:") && !text.startsWith("mali.ahb.probe:")) {
+                    if (isProbeNote && !text.startsWith("adreno.ahb.probe:") && !text.startsWith("mali.ahb.probe:")) {
                         synchronized (uiLog) {
                             summaryNotes.add(text);
                         }
                     }
-                    if (gpuOnly || isGpuNote || isHeaderNote) {
+                    if (gpuOnly || isProbeNote || isHeaderNote) {
                         formatted = "  " + text;
                     }
                 } else if ("summary".equals(type)) {

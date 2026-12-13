@@ -94,6 +94,7 @@ EXTRA_FAMILIES = {
     "bionic": "libc",
     "adreno": "graphics",
     "mali": "graphics",
+    "soccost": "pace",
     "mod": "nvn",
     "gxm": "graphics",
     "gbavideo": "graphics",

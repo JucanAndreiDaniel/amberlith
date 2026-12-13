@@ -225,6 +225,8 @@ static const struct {
     { "bionic", REPORT_FROM_SPEC },
     { "adreno", REPORT_FROM_SPEC },
     { "mali", REPORT_FROM_SPEC },
+    // Android universal all-subsystems hardware cost-calibration probes (CPU/GPU/NPU/storage/IPC).
+    { "soccost", REPORT_FROM_SPEC },
 };
 
 ReportFrom ReportSuiteFrom(const char *suite) {

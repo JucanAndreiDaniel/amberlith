@@ -45,9 +45,28 @@ final class Engine {
         return nativeRunGpuProbe(root, tmp, device);
     }
 
+    /**
+     * Universal all-subsystems hardware cost probe: runs adreno, mali, and soccost (A64 per-cluster CPU/NEON/cache/RAM,
+     * GPU KGSL/Vulkan, NPU/DSP FastRPC/NNAPI, storage, OS/IPC, display/audio) and writes cost_profile.json plus
+     * xspe-cost-android-<soc>.lisp directly into runs/<hash>_cost-probe/.
+     */
+    static int runCostProbe(Env with, String root, String tmp, String device) {
+        env = with;
+        return nativeRunCostProbe(root, tmp, device);
+    }
+
+    /** Records the active display refresh rate (Hz) for the soccost display/audio probe. */
+    static void setDisplayRefreshHz(float refreshHz) {
+        nativeSetDisplayRefreshHz(refreshHz);
+    }
+
     private static native int nativeRun(String root, String tmp, String device);
 
     private static native int nativeRunGpuProbe(String root, String tmp, String device);
+
+    private static native int nativeRunCostProbe(String root, String tmp, String device);
+
+    private static native void nativeSetDisplayRefreshHz(float refreshHz);
 
     /** Whether the case runs: false when the crash list or a crash in this run says not, its skip line written. */
     static native boolean start(String suite, String name);

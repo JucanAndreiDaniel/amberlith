@@ -41,6 +41,7 @@ ORIGIN = """static const struct { const char *suite; ReportFrom from; } ORIGINS[
     { "bionic", REPORT_FROM_SPEC },
     { "adreno", REPORT_FROM_SPEC },
     { "mali", REPORT_FROM_SPEC },
+    { "soccost", REPORT_FROM_SPEC },
     { "mod", REPORT_FROM_SPEC },
     { "gxm", REPORT_FROM_SPEC },
     { "gbavideo", REPORT_FROM_SPEC },

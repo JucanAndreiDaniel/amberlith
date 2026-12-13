@@ -235,6 +235,133 @@ PACE_REPORT = "\n".join(
 )
 
 
+ANDROID_SOCCOST_REPORT = "\n".join(
+    [
+        json.dumps({"type": "note", "text": "Amberlith 1.32.0 (fixture) starting"}),
+        json.dumps(
+            {
+                "type": "note",
+                "text": "soccost.topology: soc=SM6115; platform=bengal; cpus=8; clusters=2; lse=0; cntfrq_hz=19200000; little=4x@1805MHz(0x51:0x801); big=4x@2016MHz(0x51:0x800)",
+            }
+        ),
+        json.dumps(
+            {
+                "type": "note",
+                "text": "hardware.profile: target=android; slug=android-sm6115; model=SM6115 (bengal, 4x@1805MHz, 4x@2016MHz, Adreno (TM) 610); driver=kgsl+vulkan+nnapi; timebase_hz=19200000; cpu_cores=8",
+            }
+        ),
+        json.dumps(
+            {
+                "type": "metric",
+                "suite": "soccost",
+                "domain": "cpu",
+                "metric": "cpu_big_alu_lat",
+                "unit": "ns",
+                "bytes": 0,
+                "ok": True,
+                "median": 0.501,
+                "samples": [0.500, 0.501, 0.502, 0.501, 0.503],
+            }
+        ),
+        json.dumps(
+            {
+                "type": "metric",
+                "suite": "soccost",
+                "domain": "cpu",
+                "metric": "cpu_big_udiv_lat",
+                "unit": "ns",
+                "bytes": 0,
+                "ok": True,
+                "median": 6.250,
+                "samples": [6.20, 6.25, 6.30, 6.24, 6.26],
+            }
+        ),
+        json.dumps(
+            {
+                "type": "metric",
+                "suite": "soccost",
+                "domain": "cpu",
+                "metric": "cpu_little_alu_lat",
+                "unit": "ns",
+                "bytes": 0,
+                "ok": True,
+                "median": 0.560,
+                "samples": [0.558, 0.560, 0.561, 0.560, 0.562],
+            }
+        ),
+        json.dumps(
+            {
+                "type": "metric",
+                "suite": "soccost",
+                "domain": "memory_bus",
+                "metric": "mem_big_ram_read_16m",
+                "unit": "mbps",
+                "bytes": 16777216,
+                "ok": True,
+                "median": 8450.0,
+                "samples": [8400.0, 8450.0, 8500.0, 8440.0, 8460.0],
+                "mbps": 8450.0,
+            }
+        ),
+        json.dumps(
+            {
+                "type": "metric",
+                "suite": "soccost",
+                "domain": "gpu",
+                "metric": "vk_null_submit_wait",
+                "unit": "ns",
+                "bytes": 0,
+                "ok": True,
+                "median": 145000.0,
+                "samples": [140000.0, 145000.0, 150000.0, 144000.0, 148000.0],
+            }
+        ),
+        json.dumps(
+            {
+                "type": "metric",
+                "suite": "soccost",
+                "domain": "gpu",
+                "metric": "vk_upload_1m",
+                "unit": "mbps",
+                "bytes": 1048576,
+                "ok": True,
+                "median": 2100.0,
+                "samples": [2050.0, 2100.0, 2150.0, 2090.0, 2110.0],
+                "mbps": 2100.0,
+            }
+        ),
+        json.dumps(
+            {
+                "type": "metric",
+                "suite": "soccost",
+                "domain": "platform",
+                "metric": "ipc_futex_wake",
+                "unit": "ns",
+                "bytes": 4,
+                "ok": True,
+                "median": 9200.0,
+                "samples": [8900.0, 9200.0, 9800.0, 9100.0, 9300.0],
+                "manifest_id": "apicall:android:kernel-wait:cpu",
+            }
+        ),
+        json.dumps(
+            {
+                "type": "metric",
+                "suite": "soccost",
+                "domain": "storage_io",
+                "metric": "storage_seq_read_1m",
+                "unit": "mbps",
+                "bytes": 1048576,
+                "ok": True,
+                "median": 620.0,
+                "samples": [610.0, 620.0, 630.0, 618.0, 622.0],
+                "mbps": 620.0,
+            }
+        ),
+    ]
+)
+
+
 class XspeCostExportTests(unittest.TestCase):
     def test_ps3_cell_export_is_valid_drop_in_lisp_and_json(self):
         slug, profile, lisp = tool.export_report(CELL_REPORT)
@@ -260,6 +387,23 @@ class XspeCostExportTests(unittest.TestCase):
         self.assertIn("(in-package :isa.adreno)", lisp)
         self.assertIn("(defmodel a610", lisp)
         self.assertIn("IOCTL_KGSL_GPU_COMMAND", lisp)
+        self.assertTrue(check_balanced_parens(lisp))
+
+    def test_android_soccost_exports_a64_gpu_ipc_storage_drop_in(self):
+        slug, profile, lisp = tool.export_report(ANDROID_SOCCOST_REPORT)
+        self.assertEqual(slug, "android-sm6115")
+        self.assertEqual(profile["target"], "android")
+        self.assertEqual(profile["timebase_hz"], 19200000)
+        self.assertEqual(profile["cpu_cores"], 8)
+        self.assertTrue(profile["gpu_ok"])
+        self.assertIn("(:cpu :read :lpddr)", profile["bufplan_rates_fs"])
+        self.assertIn("(:cpu :upload :gpu)", profile["bufplan_rates_fs"])
+        self.assertIn("(:storage :seq-read)", profile["bufplan_rates_fs"])
+        self.assertIn("(patch-prop 'a64 :alu-lat-ps 501)", lisp)
+        self.assertIn("(patch-prop 'a64-little :alu-lat-ps 560)", lisp)
+        self.assertIn("(patch-prop 'adreno :vk-upload-1m-mbps 2100)", lisp)
+        self.assertIn('(register-api-call :android "kernel-wait"', lisp)
+        self.assertIn("(register-contend 'soc-bus :share '((:lpddr :mbps 8450", lisp)
         self.assertTrue(check_balanced_parens(lisp))
 
     def test_pace_report_exports_valid_profile(self):
