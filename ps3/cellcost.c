@@ -47,7 +47,7 @@ constexpr uint32_t COST_SPU_EBUSY = 0x8001000Au;
 constexpr uint32_t COST_W2_FLOATS = SPU_COST_TILE_FLOATS;
 constexpr uint32_t COST_W3_BYTES = SPU_COST_STREAM_TILES * SPU_COST_TILE_BYTES;
 constexpr uint32_t COST_W3_FLOATS = COST_W3_BYTES / 4u;
-constexpr uint32_t COST_RSX_LABEL_IDX = 64u;
+constexpr uint32_t COST_RSX_LABEL_IDX = 66u;
 constexpr uint32_t COST_W1_EXPECT_FNV = 0x813a0cf5u;
 constexpr uint32_t COST_W2_EXPECT_FNV = 0x006f4dc5u;
 constexpr uint32_t COST_W3_EXPECT_FNV = 0x6b729dc5u;
@@ -190,8 +190,8 @@ static void PpuScalarUpdate(const uint32_t *src, uint32_t *dst, uint32_t count) 
 
 /// PPU 128-bit VMX SAXPY (y = 2.0f * x + 1.5f) over 16-byte-aligned float arrays.
 static void PpuVmxSaxpy(const float *src, float *dst, uint32_t count) {
-    const alignas(16) float va[4] = { 2.0f, 2.0f, 2.0f, 2.0f };
-    const alignas(16) float vb[4] = { 1.5f, 1.5f, 1.5f, 1.5f };
+    static const alignas(16) float VA[4] = { 2.0f, 2.0f, 2.0f, 2.0f };
+    static const alignas(16) float VB[4] = { 1.5f, 1.5f, 1.5f, 1.5f };
     const uint32_t nvec = count / 4u;
     if (nvec == 0u) {
         return;
@@ -207,7 +207,7 @@ static void PpuVmxSaxpy(const float *src, float *dst, uint32_t count) {
                      "addi %0, %0, 16\n"
                      "bdnz 1b\n"
                      : "+b"(off)
-                     : "r"(nvec), "r"(va), "r"(vb), "r"(src), "r"(dst)
+                     : "r"(nvec), "r"(VA), "r"(VB), "r"(src), "r"(dst)
                      : "ctr", "memory", "v0", "v1", "v2", "v3");
 }
 
@@ -338,6 +338,7 @@ static bool SpuDispatch(uint32_t count, uint32_t cmd, uint64_t *wall_ticks,
         }
     }
     const uint64_t t1 = NowTicks();
+    __asm__ volatile("lwsync" ::: "memory");
     uint32_t max_dec = 0u;
     for (uint32_t s = 0u; s < count; ++s) {
         if (g_cellcost.acks[s].status != 1u && cmd != SPU_COST_CMD_EXIT) {
@@ -367,6 +368,7 @@ static void SpuStopGroup(void) {
     u32 status = 0u;
     (void)sysSpuThreadGroupJoin(g_cellcost.group, &cause, &status);
     (void)sysSpuThreadGroupDestroy(g_cellcost.group);
+    (void)sysSpuImageClose(&g_cellcost.image);
     g_cellcost.spu_up = false;
 }
 
@@ -727,10 +729,14 @@ static void ProbeRsxCopyAndGddr3Readback(void) {
         return;
     }
 
+    /* Write VRAM through volatile pointers so -O2 never lowers loops to memset/dcbz on uncached GDDR3. */
+    volatile uint32_t *const vram_src_w = (volatile uint32_t *)rt_src;
+    volatile uint32_t *const vram_dst_w = (volatile uint32_t *)rt_dst;
+    volatile uint32_t *const vram_wr_w = (volatile uint32_t *)rt_wr;
     for (uint32_t i = 0u; i < COST_W2_FLOATS; ++i) {
-        rt_src[i] = 0xAA000000u + i;
-        rt_dst[i] = 0u;
-        rt_wr[i] = 0u;
+        vram_src_w[i] = 0xAA000000u + i;
+        vram_dst_w[i] = 0u;
+        vram_wr_w[i] = 0u;
     }
     __asm__ volatile("sync" ::: "memory");
 
@@ -811,14 +817,17 @@ static void ProbeRsxCopyAndGddr3Readback(void) {
         }
         clear_copy_ns[r] = TicksToNs((double)(f1 - f0));
 
-        /* 3. Direct uncached PPU 64 KiB GDDR3 readback + 64 KiB GDDR3 writeback */
+        /* 3. Direct uncached PPU 64 KiB GDDR3 readback + 64 KiB GDDR3 writeback (no memcpy/dcbz!) */
         const volatile uint32_t *const vram_src = (const volatile uint32_t *)rt_src;
+        volatile uint32_t *const vram_wr = (volatile uint32_t *)rt_wr;
         const uint64_t rb0 = NowTicks();
         for (uint32_t i = 0u; i < COST_W2_FLOATS; ++i) {
             xdr_tmp[i] = vram_src[i];
         }
         const uint64_t rb1 = NowTicks();
-        memcpy(rt_wr, xdr_tmp, SPU_COST_TILE_BYTES);
+        for (uint32_t i = 0u; i < COST_W2_FLOATS; ++i) {
+            vram_wr[i] = xdr_tmp[i];
+        }
         __asm__ volatile("sync" ::: "memory");
         const uint64_t wr1 = NowTicks();
         rb_ns[r] = TicksToNs((double)(rb1 - rb0));

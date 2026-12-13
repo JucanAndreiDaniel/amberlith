@@ -375,10 +375,10 @@ const char *Ps3ScreenWhy(void) {
 
 void Ps3ScreenDown(void) {
     if (!g_ps3_screen.up) {
-        if (g_ps3_screen.context != nullptr) {
-            rsxFinish(g_ps3_screen.context, 1);
-            g_ps3_screen.context = nullptr;
-        }
+        // Headless RSX callers (e.g. cellcost) already drain their commands with a bounded
+        // backend-label wait before freeing VRAM; avoid an unbounded rsxFinish spin without
+        // videoConfigure on real consoles.
+        g_ps3_screen.context = nullptr;
         return;
     }
     if (g_ps3_screen.flipped) {

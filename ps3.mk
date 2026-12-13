@@ -80,7 +80,7 @@ $(BUILD)/spu/amberlith_spu.elf: ps3/spu/amberlith_spu.c ps3/spu/spu_ops.S ps3/sp
 	$(SPUCC) $(SPU_FLAGS) ps3/spu/amberlith_spu.c ps3/spu/spu_ops.S source/wimsytexel.c \
 		-Wl,--gc-sections -L$(PS3DEV)/spu/lib -lsputhread -o $@
 $(BUILD)/spu/amberlith_spu.o: $(BUILD)/spu/amberlith_spu.elf
-	$(BIN)/bin2s -a 64 $< | $(PS3DEV)/ppu/bin/ppu-as -o $@
+	$(BIN)/bin2s -a 128 $< | $(PS3DEV)/ppu/bin/ppu-as -o $@
 
 # The link, kept only when the main thread's stack its process parameters ask lv2 for (the sixth
 # word of .sys_proc_param, big-endian) is 0x00100000: 1 MiB in bytes, the unit lv2 reads
