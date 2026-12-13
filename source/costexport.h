@@ -7,24 +7,30 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "costmanifest_gen.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/// Shared hardware cost-calibration profile schema and zero-friction xspe drop-in exporter.
+/// Shared universal hardware cost-calibration profile schema and zero-friction xspe drop-in exporter.
 ///
-/// Frontends populate a CostProfile from bounded hardware probes (PS3 Cell/SPU/RSX, Android GPU,
-/// Switch/host timing), emit each measurement as a structured `"type":"metric"` line in
-/// `report.jsonl`, and write two sanitised files into the run folder:
+/// Compiled into every Amberlith target executable (Host, Switch, Ounce, Android, PS4, PS3, PS2,
+/// PS1, Vita, GameCube, 3DS, NDS, GBA). Frontends populate a CostProfile from bounded hardware and
+/// peripheral probes (CPU, GPU, NPU/DSP, coprocessor, memory/bus, storage/I/O, media, network,
+/// window/display, input, timer/wait), emit each measurement as a structured `"type":"metric"`
+/// line in `report.jsonl`, and write two sanitised files into the run folder:
 ///   - `cost_profile.json`: structured hardware metrics with all individual runs and medians;
 ///   - `xspe-cost-<slug>.lisp`: directly-deployable xspe calibration file containing hardware
-///     properties and bufplan `:rates` (femtoseconds per byte/op), with zero personal paths,
-///     serials, MACs, or IP addresses.
+///     `:props`, bufplan `:rates` (femtoseconds per byte/op), `defapicall` peripheral latencies,
+///     and `defcontend` shared-bus bandwidths, with zero personal paths, serials, MACs, or IPs.
 
 #define COST_SAMPLES_MAX 5u
-#define COST_METRICS_MAX 24u
-#define COST_RATES_MAX 16u
-#define COST_PROPS_MAX 24u
+#define COST_METRICS_MAX 32u
+#define COST_RATES_MAX 24u
+#define COST_PROPS_MAX 32u
+#define COST_APICALLS_MAX 24u
+#define COST_CONTENDS_MAX 16u
 
 typedef enum {
     COST_TARGET_CELL = 0,
@@ -32,6 +38,18 @@ typedef enum {
     COST_TARGET_GPU_ADRENO,
     COST_TARGET_GPU_MALI,
     COST_TARGET_HOST,
+    COST_TARGET_SWITCH,
+    COST_TARGET_OUNCE,
+    COST_TARGET_VITA,
+    COST_TARGET_PS4,
+    COST_TARGET_PS2,
+    COST_TARGET_PS1,
+    COST_TARGET_GC,
+    COST_TARGET_3DS,
+    COST_TARGET_NDS,
+    COST_TARGET_GBA,
+    COST_TARGET_ANDROID,
+    COST_TARGET_GENERIC,
 } CostTargetKind;
 
 typedef struct {
@@ -47,6 +65,8 @@ typedef struct {
     uint32_t fnv1a;
     bool has_fnv1a;
     bool ok;
+    /// Optional xspe cost-manifest probe ID (e.g. "apicall:fastrpc:FASTRPC_IOCTL_INVOKE:cpu").
+    const char *manifest_id;
 } CostMetric;
 
 typedef struct {
@@ -66,6 +86,30 @@ typedef struct {
 } CostModelProp;
 
 typedef struct {
+    /// Peripheral API keyword (without leading ':'), e.g. "fastrpc", "storage", "network", "ffmpeg".
+    const char *api;
+    /// API command string, e.g. "FASTRPC_IOCTL_INVOKE", "nvme_rand_read_4k".
+    const char *command;
+    /// Call kind keyword (without leading ':'): "issue", "wait", "poll", "sync", or "work".
+    const char *kind;
+    /// Measured median CPU latency in nanoseconds.
+    uint64_t cpu_ns;
+    /// Optional measured p99 latency in nanoseconds (0 = omit :p99).
+    uint64_t p99_ns;
+} CostApiCall;
+
+typedef struct {
+    /// Target xspe contention model symbol, e.g. "cell-bus", "host-bus".
+    const char *model;
+    /// Shared resource keyword (without leading ':'), e.g. "dram", "pcie-gen4", "xdr".
+    const char *resource;
+    /// Measured sustained bandwidth in MB/s.
+    uint64_t mbps;
+    /// Shared-access efficiency in thousandths (1..1000; 0 defaults to 1000).
+    uint32_t efficiency_permille;
+} CostContendResource;
+
+typedef struct {
     CostTargetKind target;
     const char *slug;
     const char *hardware_model;
@@ -81,7 +125,32 @@ typedef struct {
     CostRate rates[COST_RATES_MAX];
     uint32_t prop_count;
     CostModelProp props[COST_PROPS_MAX];
+    uint32_t apicall_count;
+    CostApiCall apicalls[COST_APICALLS_MAX];
+    uint32_t contend_count;
+    CostContendResource contends[COST_CONTENDS_MAX];
 } CostProfile;
+
+/// Returns the synced xspe cost-manifest schema string ("xspe-cost-manifest-v1").
+const char *CostExportManifestSchema(void);
+
+/// Returns the number of live domains in the synced xspe manifest.
+uint32_t CostExportManifestDomainCount(void);
+
+/// Returns the domain descriptor at @p index, or NULL if out of range.
+const CostManifestDomainSpec *CostExportManifestDomain(uint32_t index);
+
+/// Looks up a domain descriptor by exact @p name (e.g. "fastrpc", "media", "cpu"), or NULL.
+const CostManifestDomainSpec *CostExportManifestFindDomain(const char *name);
+
+/// Returns the number of compact probe entries compiled into this binary from xspe's manifest.
+uint32_t CostExportManifestProbeCount(void);
+
+/// Returns the manifest probe descriptor at @p index, or NULL if out of range.
+const CostManifestProbeSpec *CostExportManifestProbe(uint32_t index);
+
+/// Looks up a manifest probe descriptor by exact @p id, or returns NULL when absent.
+const CostManifestProbeSpec *CostExportManifestFindProbe(const char *id);
 
 /// Sanitises @p raw into a lowercase `[a-z0-9-]` device slug suitable for `xspe-cost-<slug>.lisp`.
 /// Returns the length written (excluding NUL); falls back to `"device"` when empty.
@@ -99,7 +168,7 @@ void CostExportEmitMetricLine(const char *suite, const CostMetric *metric);
 bool CostExportWriteJson(const char *path, const CostProfile *profile);
 
 /// Writes a zero-edit, directly-deployable `xspe-cost-<slug>.lisp` file at @p path matching xspe's
-/// cost model and bufplan `:rates` conventions. Returns true on success.
+/// cost model, bufplan `:rates`, `defapicall`, and `defcontend` conventions. Returns true on success.
 bool CostExportWriteLisp(const char *path, const CostProfile *profile);
 
 #ifdef __cplusplus

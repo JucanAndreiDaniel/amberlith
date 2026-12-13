@@ -1,12 +1,63 @@
 // SPDX-FileCopyrightText: Copyright 2026 Amberlith contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#define COST_MANIFEST_DEFINE_TABLES
 #include "costexport.h"
 
 #include <stdio.h>
 #include <string.h>
 
 #include "report.h"
+
+const char *CostExportManifestSchema(void) {
+    return COST_MANIFEST_SCHEMA;
+}
+
+uint32_t CostExportManifestDomainCount(void) {
+    return COST_MANIFEST_DOMAIN_COUNT;
+}
+
+const CostManifestDomainSpec *CostExportManifestDomain(uint32_t index) {
+    if (index >= COST_MANIFEST_DOMAIN_COUNT) {
+        return NULL;
+    }
+    return &kCostManifestDomains[index];
+}
+
+const CostManifestDomainSpec *CostExportManifestFindDomain(const char *name) {
+    if (name == NULL || name[0] == '\0') {
+        return NULL;
+    }
+    for (uint32_t i = 0u; i < COST_MANIFEST_DOMAIN_COUNT; ++i) {
+        if (strcmp(kCostManifestDomains[i].name, name) == 0) {
+            return &kCostManifestDomains[i];
+        }
+    }
+    return NULL;
+}
+
+uint32_t CostExportManifestProbeCount(void) {
+    return COST_MANIFEST_HEADER_PROBE_COUNT;
+}
+
+const CostManifestProbeSpec *CostExportManifestProbe(uint32_t index) {
+    if (index >= COST_MANIFEST_HEADER_PROBE_COUNT) {
+        return NULL;
+    }
+    return &kCostManifestProbes[index];
+}
+
+const CostManifestProbeSpec *CostExportManifestFindProbe(const char *id) {
+    if (id == NULL || id[0] == '\0') {
+        return NULL;
+    }
+    for (uint32_t i = 0u; i < COST_MANIFEST_HEADER_PROBE_COUNT; ++i) {
+        if (strcmp(kCostManifestProbes[i].id, id) == 0) {
+            return &kCostManifestProbes[i];
+        }
+    }
+    return NULL;
+}
 
 static const char *TargetWord(CostTargetKind target) {
     switch (target) {
@@ -18,6 +69,30 @@ static const char *TargetWord(CostTargetKind target) {
         return "gpu-adreno";
     case COST_TARGET_GPU_MALI:
         return "gpu-mali";
+    case COST_TARGET_SWITCH:
+        return "switch";
+    case COST_TARGET_OUNCE:
+        return "ounce";
+    case COST_TARGET_VITA:
+        return "vita";
+    case COST_TARGET_PS4:
+        return "ps4";
+    case COST_TARGET_PS2:
+        return "ps2";
+    case COST_TARGET_PS1:
+        return "ps1";
+    case COST_TARGET_GC:
+        return "gc";
+    case COST_TARGET_3DS:
+        return "3ds";
+    case COST_TARGET_NDS:
+        return "nds";
+    case COST_TARGET_GBA:
+        return "gba";
+    case COST_TARGET_ANDROID:
+        return "android";
+    case COST_TARGET_GENERIC:
+        return "generic";
     case COST_TARGET_HOST:
     default:
         return "host";
@@ -97,6 +172,21 @@ static void WriteLispSafe(FILE *f, const char *s) {
     }
 }
 
+static void WriteLispSymbolSafe(FILE *f, const char *s) {
+    if (s == NULL) {
+        return;
+    }
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+        unsigned char c = *p;
+        if (c >= 'A' && c <= 'Z') {
+            c = (unsigned char)(c - 'A' + 'a');
+        }
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            fputc((int)c, f);
+        }
+    }
+}
+
 void CostExportEmitMetricLine(const char *suite, const CostMetric *metric) {
     if (suite == NULL || metric == NULL || metric->name == NULL) {
         return;
@@ -158,6 +248,15 @@ void CostExportEmitMetricLine(const char *suite, const CostMetric *metric) {
         }
         at += wrote;
     }
+    if (metric->manifest_id != NULL && metric->manifest_id[0] != '\0') {
+        char esc_mid[160];
+        (void)ReportEscape(esc_mid, sizeof(esc_mid), metric->manifest_id);
+        wrote = snprintf(line + at, sizeof(line) - (size_t)at, ",\"manifest_id\":\"%s\"", esc_mid);
+        if (wrote <= 0 || (size_t)(at + wrote) >= sizeof(line)) {
+            return;
+        }
+        at += wrote;
+    }
     wrote = snprintf(line + at, sizeof(line) - (size_t)at, "}");
     if (wrote <= 0 || (size_t)(at + wrote) >= sizeof(line)) {
         return;
@@ -179,6 +278,9 @@ bool CostExportWriteJson(const char *path, const CostProfile *profile) {
 
     fprintf(f, "{\n");
     fprintf(f, "  \"schema\": \"amberlith-cost-profile-v1\",\n");
+    fprintf(f, "  \"manifest_schema\": ");
+    WriteJsonString(f, COST_MANIFEST_SCHEMA);
+    fprintf(f, ",\n");
     fprintf(f, "  \"target\": ");
     WriteJsonString(f, TargetWord(profile->target));
     fprintf(f, ",\n");
@@ -237,6 +339,10 @@ bool CostExportWriteJson(const char *path, const CostProfile *profile) {
         if (m->has_fnv1a) {
             fprintf(f, ",\n      \"fnv1a\": \"0x%08x\"", (unsigned)m->fnv1a);
         }
+        if (m->manifest_id != NULL && m->manifest_id[0] != '\0') {
+            fprintf(f, ",\n      \"manifest_id\": ");
+            WriteJsonString(f, m->manifest_id);
+        }
         fprintf(f, "\n    }%s\n", i + 1u < mcount ? "," : "");
     }
     fprintf(f, "  ],\n");
@@ -277,7 +383,57 @@ bool CostExportWriteJson(const char *path, const CostProfile *profile) {
         fprintf(f, ", \"value\": %llu}", (unsigned long long)profile->props[i].value);
         first_prop = false;
     }
-    fprintf(f, "%s  ]\n", first_prop ? "" : "\n");
+    fprintf(f, "%s  ],\n", first_prop ? "" : "\n");
+
+    fprintf(f, "  \"xspe_api_calls\": [\n");
+    const uint32_t acount =
+        profile->apicall_count <= COST_APICALLS_MAX ? profile->apicall_count : COST_APICALLS_MAX;
+    bool first_api = true;
+    for (uint32_t i = 0u; i < acount; ++i) {
+        const CostApiCall *a = &profile->apicalls[i];
+        if (a->api == NULL || a->command == NULL) {
+            continue;
+        }
+        if (!first_api) {
+            fprintf(f, ",\n");
+        }
+        fprintf(f, "    {\"api\": ");
+        WriteJsonString(f, a->api);
+        fprintf(f, ", \"command\": ");
+        WriteJsonString(f, a->command);
+        fprintf(f, ", \"kind\": ");
+        WriteJsonString(f, a->kind != NULL ? a->kind : "sync");
+        fprintf(f, ", \"cpu_ns\": %llu", (unsigned long long)a->cpu_ns);
+        if (a->p99_ns > 0u) {
+            fprintf(f, ", \"p99_ns\": %llu", (unsigned long long)a->p99_ns);
+        }
+        fprintf(f, "}");
+        first_api = false;
+    }
+    fprintf(f, "%s  ],\n", first_api ? "" : "\n");
+
+    fprintf(f, "  \"xspe_contend_resources\": [\n");
+    const uint32_t ccount =
+        profile->contend_count <= COST_CONTENDS_MAX ? profile->contend_count : COST_CONTENDS_MAX;
+    bool first_contend = true;
+    for (uint32_t i = 0u; i < ccount; ++i) {
+        const CostContendResource *c = &profile->contends[i];
+        if (c->model == NULL || c->resource == NULL || c->mbps == 0u) {
+            continue;
+        }
+        if (!first_contend) {
+            fprintf(f, ",\n");
+        }
+        fprintf(f, "    {\"model\": ");
+        WriteJsonString(f, c->model);
+        fprintf(f, ", \"resource\": ");
+        WriteJsonString(f, c->resource);
+        fprintf(f, ", \"mbps\": %llu, \"efficiency_permille\": %u}",
+                (unsigned long long)c->mbps,
+                (unsigned)(c->efficiency_permille > 0u ? c->efficiency_permille : 1000u));
+        first_contend = false;
+    }
+    fprintf(f, "%s  ]\n", first_contend ? "" : "\n");
     fprintf(f, "}\n");
     const bool ok = !ferror(f) && fflush(f) == 0;
     return fclose(f) == 0 && ok;
@@ -307,6 +463,8 @@ bool CostExportWriteLisp(const char *path, const CostProfile *profile) {
         WriteLispSafe(f, profile->driver);
         fprintf(f, "\n");
     }
+    fprintf(f, ";;;; Manifest schema: %s (%u probes tracked).\n", COST_MANIFEST_SCHEMA,
+            (unsigned)COST_MANIFEST_TOTAL_PROBES);
     fprintf(f, ";;;; Hardware metrics only (no local paths, serials, MACs, or IP addresses).\n");
     fprintf(f, ";;;; Ready to drop straight into an xspe PR with zero manual editing.\n");
     if (profile->target == COST_TARGET_CELL) {
@@ -314,8 +472,8 @@ bool CostExportWriteLisp(const char *path, const CostProfile *profile) {
         fprintf(f, ";;;; (src/isa/ppc/cost.lisp, src/isa/spu/cost.lisp, src/isa/rsx/cost.lisp)\n");
         fprintf(f, ";;;; and exports bufplan :rates in femtoseconds per byte/op.\n");
     } else {
-        fprintf(f, ";;;; Exports calibrated hardware :props and bufplan :rates (femtoseconds\n");
-        fprintf(f, ";;;; per byte/op) matching src/core/cost.lisp and src/core/bufplan.lisp.\n");
+        fprintf(f, ";;;; Exports calibrated hardware :props, bufplan :rates, peripheral defapicall\n");
+        fprintf(f, ";;;; latencies, and shared-bus defcontend capacities for xspe.\n");
     }
     fprintf(f, "\n");
     fprintf(f, "(in-package :core)\n\n");
@@ -323,6 +481,7 @@ bool CostExportWriteLisp(const char *path, const CostProfile *profile) {
 
     fprintf(f, "  (defparameter *amberlith-cost-profile-%s*\n", slug);
     fprintf(f, "    '(:schema \"amberlith-cost-profile-v1\"\n");
+    fprintf(f, "      :manifest-schema \"%s\"\n", COST_MANIFEST_SCHEMA);
     fprintf(f, "      :target :%s\n", TargetWord(profile->target));
     fprintf(f, "      :hardware-model \"");
     WriteLispSafe(f, profile->hardware_model != NULL ? profile->hardware_model : slug);
@@ -356,7 +515,7 @@ bool CostExportWriteLisp(const char *path, const CostProfile *profile) {
     fprintf(f, ")))\n\n");
 
     fprintf(f, "  (defun apply-amberlith-cost-%s ()\n", slug);
-    fprintf(f, "    \"Overlay hardware-measured Amberlith calibration properties onto loaded xspe cost models.\"\n");
+    fprintf(f, "    \"Overlay hardware-measured Amberlith calibration properties onto loaded xspe registries.\"\n");
     const uint32_t pcount =
         profile->prop_count <= COST_PROPS_MAX ? profile->prop_count : COST_PROPS_MAX;
     bool any_prop = false;
@@ -380,6 +539,45 @@ bool CostExportWriteLisp(const char *path, const CostProfile *profile) {
         }
         fprintf(f, "      nil)\n");
     }
+
+    const uint32_t acount =
+        profile->apicall_count <= COST_APICALLS_MAX ? profile->apicall_count : COST_APICALLS_MAX;
+    for (uint32_t i = 0u; i < acount; ++i) {
+        const CostApiCall *a = &profile->apicalls[i];
+        if (a->api == NULL || a->command == NULL) {
+            continue;
+        }
+        fprintf(f, "    (when (fboundp 'register-api-call)\n");
+        fprintf(f, "      (register-api-call :");
+        WriteLispSymbolSafe(f, a->api);
+        fprintf(f, " \"");
+        WriteLispSafe(f, a->command);
+        fprintf(f, "\" '(:kind :");
+        WriteLispSymbolSafe(f, a->kind != NULL ? a->kind : "sync");
+        fprintf(f, " :cost (:cpu %llu", (unsigned long long)a->cpu_ns);
+        if (a->p99_ns > 0u) {
+            fprintf(f, " :p99 %llu", (unsigned long long)a->p99_ns);
+        }
+        fprintf(f, "))))\n");
+    }
+
+    const uint32_t ccount =
+        profile->contend_count <= COST_CONTENDS_MAX ? profile->contend_count : COST_CONTENDS_MAX;
+    for (uint32_t i = 0u; i < ccount; ++i) {
+        const CostContendResource *c = &profile->contends[i];
+        if (c->model == NULL || c->resource == NULL || c->mbps == 0u) {
+            continue;
+        }
+        const uint32_t eff = c->efficiency_permille > 0u ? c->efficiency_permille : 1000u;
+        fprintf(f, "    (when (fboundp 'register-contend)\n");
+        fprintf(f, "      (register-contend '");
+        WriteLispSymbolSafe(f, c->model);
+        fprintf(f, " :share '((:");
+        WriteLispSymbolSafe(f, c->resource);
+        fprintf(f, " :mbps %llu :efficiency-permille %u))))\n",
+                (unsigned long long)c->mbps, (unsigned)eff);
+    }
+
     if (profile->target == COST_TARGET_CELL) {
         fprintf(f, "    (let ((fn (and (find-package :isa.rsx)\n");
         fprintf(f, "                   (find-symbol \"CELL-REGISTER-PASS-HOST\" :isa.rsx))))\n");

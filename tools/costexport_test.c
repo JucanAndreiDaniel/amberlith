@@ -112,6 +112,27 @@ int main(void) {
         Fail("CostMbpsToFsPerByte failed");
     }
 
+    /* Verify synced xspe cost-manifest tables compiled into every Amberlith executable */
+    if (strcmp(CostExportManifestSchema(), "xspe-cost-manifest-v1") != 0 ||
+        CostExportManifestDomainCount() < 10u || CostExportManifestProbeCount() < 50u) {
+        Fail("CostExportManifest metadata unexpected");
+    }
+    if (CostExportManifestFindDomain("fastrpc") == NULL ||
+        CostExportManifestFindDomain("media") == NULL ||
+        CostExportManifestFindDomain("contend") == NULL) {
+        Fail("CostExportManifestFindDomain failed");
+    }
+    const CostManifestProbeSpec *fastrpc_probe =
+        CostExportManifestFindProbe("apicall:fastrpc:FASTRPC_IOCTL_INVOKE:cpu");
+    if (fastrpc_probe == NULL || strcmp(fastrpc_probe->domain, "fastrpc") != 0) {
+        Fail("CostExportManifestFindProbe missed Hexagon FastRPC probe");
+    }
+    const CostManifestProbeSpec *spu_probe =
+        CostExportManifestFindProbe("cost_model:cell-spu:prop:dispatch-overhead-ns");
+    if (spu_probe == NULL || strcmp(spu_probe->domain, "spu") != 0) {
+        Fail("CostExportManifestFindProbe missed Cell SPU probe");
+    }
+
     CostProfile p;
     memset(&p, 0, sizeof(p));
     p.target = COST_TARGET_CELL;
@@ -195,6 +216,64 @@ int main(void) {
     }
     CheckParensBalanced(gpu_lisp);
     free(gpu_lisp);
+
+    /* Also verify unified multi-peripheral target (Android A64 + GPU + Hexagon NPU + LPDDR bus) */
+    CostProfile uni;
+    memset(&uni, 0, sizeof(uni));
+    uni.target = COST_TARGET_ANDROID;
+    uni.slug = "sm6115-unified";
+    uni.hardware_model = "Snapdragon 662 (A64 + Adreno 610 + Hexagon 683)";
+    uni.driver = "kgsl+fastrpc";
+    uni.amberlith_version = "1.32.0";
+    uni.cpu_cores = 8u;
+    uni.gpu_ok = true;
+    uni.metric_count = 1u;
+    uni.metrics[0] = (CostMetric){
+        .domain = "npu_dsp",
+        .name = "fastrpc_invoke",
+        .unit = "ns",
+        .median = 31200.0,
+        .samples = { 29800.0, 31200.0, 44900.0 },
+        .sample_count = 3u,
+        .ok = true,
+        .manifest_id = "apicall:fastrpc:FASTRPC_IOCTL_INVOKE:cpu",
+    };
+    uni.apicall_count = 1u;
+    uni.apicalls[0] = (CostApiCall){
+        .api = "fastrpc",
+        .command = "FASTRPC_IOCTL_INVOKE",
+        .kind = "sync",
+        .cpu_ns = 31200u,
+        .p99_ns = 44900u,
+    };
+    uni.contend_count = 1u;
+    uni.contends[0] = (CostContendResource){
+        .model = "soc-bus",
+        .resource = "lpddr4x",
+        .mbps = 14900u,
+        .efficiency_permille = 780u,
+    };
+    const char *uni_json_path = "build-host/test-cost-uni.json";
+    const char *uni_lisp_path = "build-host/test-xspe-cost-uni.lisp";
+    if (!CostExportWriteJson(uni_json_path, &uni) || !CostExportWriteLisp(uni_lisp_path, &uni)) {
+        Fail("CostExportWrite*(unified) failed");
+    }
+    char *uni_json = ReadWhole(uni_json_path);
+    char *uni_lisp = ReadWhole(uni_lisp_path);
+    if (strstr(uni_json, "\"manifest_schema\": \"xspe-cost-manifest-v1\"") == NULL ||
+        strstr(uni_json, "\"FASTRPC_IOCTL_INVOKE\"") == NULL ||
+        strstr(uni_json, "\"lpddr4x\"") == NULL) {
+        Fail("Unified JSON missing peripheral fields");
+    }
+    if (strstr(uni_lisp, "(register-api-call :fastrpc \"FASTRPC_IOCTL_INVOKE\"") == NULL ||
+        strstr(uni_lisp, "(register-contend 'soc-bus :share '((:lpddr4x :mbps 14900") == NULL) {
+        Fail("Unified Lisp missing peripheral overlay forms");
+    }
+    CheckParensBalanced(uni_lisp);
+    free(uni_json);
+    free(uni_lisp);
+    remove(uni_json_path);
+    remove(uni_lisp_path);
 
     remove(json_path);
     remove(lisp_path);
