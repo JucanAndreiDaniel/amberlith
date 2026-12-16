@@ -480,6 +480,15 @@ def extract_android_soccost_profile(objects, version, manifest_schema=None, mani
             continue
         txt = obj.get("text", "")
         if txt.startswith("hardware.profile:"):
+            m_tgt = re.search(r"target=([^;]+)", txt)
+            if m_tgt and m_tgt.group(1).strip() != "android":
+                # source/soccost.c's other machines (a Linux desktop) write their own export, with the xspe
+                # models their CPU and GPU take, which this mirror of Android's does not work out
+                raise ValueError(
+                    f"the soccost report says target={sanitise_text(m_tgt.group(1).strip())}; this tool mirrors "
+                    "target=android's export alone, and that machine wrote its cost_profile.json and "
+                    "xspe-cost-<slug>.lisp into its run folder itself"
+                )
             m_slug = re.search(r"slug=([^;]+)", txt)
             m_hw = re.search(r"model=([^;]+)", txt)
             m_drv = re.search(r"driver=([^;]+)", txt)
@@ -1107,7 +1116,11 @@ def main(argv=None):
         print(f"xspe-cost-export: {err}", file=sys.stderr)
         return 2
 
-    exported = export_report(text, slug_override=args.slug, manifest_path=args.manifest)
+    try:
+        exported = export_report(text, slug_override=args.slug, manifest_path=args.manifest)
+    except ValueError as err:
+        print(f"xspe-cost-export: {args.report}: {err}", file=sys.stderr)
+        return 1
     if exported is None:
         print(f"xspe-cost-export: no cost calibration or GPU probe data in {args.report}", file=sys.stderr)
         return 1

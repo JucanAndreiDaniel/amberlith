@@ -18,7 +18,7 @@
 #include "platform.h"
 #include "report.h"
 #include "runner.h"
-#include "soccost.h"
+#include "soccost_android.h"
 #include "tests/tests.h"
 
 extern void AndroidSetLogSink(void (*sink)(const char *line, size_t length));

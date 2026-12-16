@@ -12,10 +12,10 @@ extern "C" {
 /// headless / unavailable).
 void AndroidSocCostSetContext(const char *run_dir, float display_refresh_hz);
 
-/// Runs the universal Android all-subsystems hardware cost-calibration suite (`soccost`):
-/// auto-discovers CPU clusters, measures A64/CPU ALU/NEON/branch/atomics/cache/RAM, GPU
-/// KGSL/Vulkan transfer & compute dispatch, NPU/DSP FastRPC & NNAPI accelerators, storage,
-/// OS/IPC, and display/audio, then exports zero-PII calibration files into the run folder.
+/// Runs the cost probes (`soccost`, source/soccost.h) with Android's own: auto-discovers CPU
+/// clusters, measures A64/CPU ALU/NEON/branch/atomics/cache/RAM, GPU KGSL/Vulkan transfer &
+/// compute dispatch, NPU/DSP FastRPC & NNAPI accelerators, storage, OS/IPC, and display/audio,
+/// then exports zero-PII calibration files into the run folder.
 void RunAndroidSocCost(void);
 
 #ifdef __cplusplus

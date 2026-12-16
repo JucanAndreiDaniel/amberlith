@@ -31,6 +31,13 @@ extern "C" {
 #define COST_PROPS_MAX 96u
 #define COST_APICALLS_MAX 48u
 #define COST_CONTENDS_MAX 24u
+#define COST_VKFITS_MAX 8u
+#define COST_VKFIT_TERMS_MAX 2u
+
+/// The model word of a GPU prop that belongs to the profile's Vulkan device: the Lisp export
+/// patches it onto the cost model xspe's own table gives that device (src/isa/vk/gpus.lisp,
+/// vk-gpu-cost-model), resolved when the file loads.
+#define COST_MODEL_VK_DEVICE "vk-gpu"
 
 typedef enum {
     COST_TARGET_CELL = 0,
@@ -49,6 +56,7 @@ typedef enum {
     COST_TARGET_NDS,
     COST_TARGET_GBA,
     COST_TARGET_ANDROID,
+    COST_TARGET_LINUX,
     COST_TARGET_GENERIC,
 } CostTargetKind;
 
@@ -109,6 +117,27 @@ typedef struct {
     uint32_t efficiency_permille;
 } CostContendResource;
 
+/// One term of a vkcost fit: its category ("a" for the base cost, "bytes", "groups-of-64" ...), ns
+/// a unit of it and the standard error.
+typedef struct {
+    const char *category;
+    double value_ns;
+    double stderr_ns;
+} CostVkTerm;
+
+/// One fit of xspe's tools/vkcost (fit.py's cost = A + B1*C1 ...), as its fits.csv has it and
+/// costgen writes it into a DEFVKCOST: a Vulkan command, the group it was measured in, the GPU's
+/// time or the CPU's, how many measured cases it has and its worst relative residual.
+typedef struct {
+    const char *command;
+    const char *group;
+    bool gpu;
+    uint32_t points;
+    double resid;
+    uint32_t term_count;
+    CostVkTerm terms[COST_VKFIT_TERMS_MAX];
+} CostVkFit;
+
 typedef struct {
     CostTargetKind target;
     const char *slug;
@@ -129,6 +158,16 @@ typedef struct {
     CostApiCall apicalls[COST_APICALLS_MAX];
     uint32_t contend_count;
     CostContendResource contends[COST_CONTENDS_MAX];
+    /// The xspe cost model the CPU's props calibrate and how it was chosen (NULL: not said).
+    const char *cpu_model;
+    const char *cpu_model_from;
+    /// The Vulkan device the GPU's props and fits are of (vendor nought: none); COST_MODEL_VK_DEVICE
+    /// props and the fits go to the model xspe's table gives it.
+    uint32_t gpu_vendor_id;
+    uint32_t gpu_device_id;
+    const char *gpu_name;
+    uint32_t vkfit_count;
+    CostVkFit vkfits[COST_VKFITS_MAX];
 } CostProfile;
 
 /// Returns the synced xspe cost-manifest schema string ("xspe-cost-manifest-v1").
@@ -155,6 +194,14 @@ const CostManifestProbeSpec *CostExportManifestFindProbe(const char *id);
 /// Sanitises @p raw into a lowercase `[a-z0-9-]` device slug suitable for `xspe-cost-<slug>.lisp`.
 /// Returns the length written (excluding NUL); falls back to `"device"` when empty.
 size_t CostExportSlug(char *out, size_t out_size, const char *raw);
+
+/// The x86-64 cost model of xspe's that a core takes (src/isa/x86/cost/<model>.lisp: znver1 to
+/// znver5, skl, skx, glc, rpl; generic-cpu, core's, for any other), as XSPE_COST_CPU=auto takes
+/// the core of the building machine, from CPUID's vendor ("AuthenticAMD", "GenuineIntel"), display
+/// family and display model; @p from says how: the core name -march=native gives them and the
+/// model xspe maps that name to.
+const char *CostExportX86Model(const char *vendor, uint32_t family, uint32_t model, char *from,
+                               size_t from_size);
 
 /// Converts throughput in megabytes/second (10^6 bytes/s) to femtoseconds per byte (10^15 fs/s).
 /// Returns 0 when @p mbps is not positive.
