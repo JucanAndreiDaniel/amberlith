@@ -20,6 +20,7 @@ nightly's carry the commit after it, `amberlith-0.18.0-0123abc.nro`. Only the CI
 | `amberlith-ps1-0.18.0.exe` | the probe on a PS1 sent through a serial cable or from a disc, and in a PS1 emulator such as xspe, which prints its report ([On the PS1](PS1.md)) |
 | `amberlith-ps1-disc-0.18.0.zip` | the EXE on a disc, `amberlith.cue` and the `amberlith.bin` it names, whose `SYSTEM.CNF` boots it in a PS1 emulator such as xspe ([Its disc](PS1.md#its-disc)) |
 | `amberlith-ps4-0.18.0.bin` | the probe's `eboot.bin` on a PS4 with homebrew enabled from a loader that starts one, and in a PS4 emulator such as xspe ([On the PS4](PS4.md)) |
+| `amberlith-linux-x86_64-0.18.0` | the probe as an x86-64 program for a Linux desktop with glibc 2.31 or later, a Steam Deck in Desktop Mode among them, run from a terminal once made executable ([On a Linux desktop](Linux.md)) |
 | `amberlith-gc-0.18.0.dol` | the probe on a GameCube from a loader such as Swiss, and in a GameCube emulator such as xspe, which prints its report ([On the GameCube](GameCube.md)) |
 | `amberlith-ounce-0.18.0.zip` | the probe as a Switch 2 program, which ScarletNX runs ([Ounce](Ounce.md)) |
 | `amberlith-mod-0.18.0.zip` | the probe as a mod of a game, the nvn suite on the game's own driver ([Mod](Mod.md)) |
@@ -47,7 +48,7 @@ sha256sum -c amberlith-*.nro.sha256
 fetched again; a dated nightly and a version never change. A pull request's builds are its Build run's artifacts,
 named as a nightly's, `amberlith-<version>-<commit>.nro`, `.apk`, `.vpk`, `.3dsx`, `.nds`, `.gba`, `.self`, `.pkg`,
 `amberlith-ps3-<version>-<commit>.iso`, `amberlith-ps2-<version>-<commit>.elf` and `.iso`,
-`amberlith-ps1-<version>-<commit>.exe`, `amberlith-ps1-disc-<version>-<commit>.zip`, `amberlith-gc-<version>-<commit>.dol`, `amberlith-ps4-<version>-<commit>.bin`,
+`amberlith-ps1-<version>-<commit>.exe`, `amberlith-ps1-disc-<version>-<commit>.zip`, `amberlith-gc-<version>-<commit>.dol`, `amberlith-ps4-<version>-<commit>.bin`, `amberlith-linux-x86_64-<version>-<commit>`,
 `amberlith-ounce-<version>-<commit>.zip` and
 `amberlith-mod-<version>-<commit>.zip`, linked from a comment on the pull request (a fork's on the run's page).
 
@@ -75,7 +76,9 @@ named as a nightly's, `amberlith-<version>-<commit>.nro`, `.apk`, `.vpk`, `.3dsx
   to name the same commit and to start its first section at 0x100, as elf2dol lays a DOL out, and uploaded the same
   way ([On the GameCube](GameCube.md)); the PS4's eboot with the OpenOrbis PS4 Toolchain's release v0.5.4, held
   to its hash, and the runner's clang and lld, checked to name the same commit and to start with a PS4 SELF's magic,
-  and uploaded the same way ([On the PS4](PS4.md)); each disc image is the program's, the file its boot names checked to be the
+  and uploaded the same way ([On the PS4](PS4.md)); the Linux program with zig 0.17.1's cc, held to its hash, against
+  glibc 2.31's symbols, checked to ask for none newer, to run `quick all` on the runner, to be a 64-bit ELF and to
+  name the same commit, and uploaded the same way ([On a Linux desktop](Linux.md)); each disc image is the program's, the file its boot names checked to be the
   program byte for byte;
   then `make -f host.mk host-run`. Each
   artifact is named after `VERSION` and the commit, and a `VERSION` that is no version stops the build. A tag must be
@@ -87,7 +90,7 @@ named as a nightly's, `amberlith-<version>-<commit>.nro`, `.apk`, `.vpk`, `.3dsx
   `exefs/subsdk9`, and `exefs/main.npdm`), each starting as an NSO or an NPDM does, and the VPK to hold its
   `eboot.bin`, a SELF, and `sce_sys/param.sfo`, an SFO, the 3DSX to start with a 3DSX header, the NDS's and the
   GBA ROM's headers to name Amberlith, the PS3's SELF and package to start with a SELF's and a PKG's, the PS2's ELF
-  with an ELF's and the PS1's EXE with `PS-X EXE`, each disc image of 2048-byte sectors to have `CD001` in sector 16,
+  with an ELF's, the PS1's EXE with `PS-X EXE`, the Linux program with a 64-bit little-endian ELF's, each disc image of 2048-byte sectors to have `CD001` in sector 16,
   and the PS1's disc zip to hold exactly `amberlith.cue`, naming `amberlith.bin`, and `amberlith.bin`, which starts
   with a sector's sync pattern. Each release lists the changes since the one before.
 - A version's release also gets a message on Discord, on the channel of the secret `DISCORD_WEBHOOK_RELEASES`;

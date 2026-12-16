@@ -693,6 +693,67 @@ jobs:
           archive: false
           if-no-files-found: error
 
+  # A Linux desktop's program on x86-64 (docs/Linux.md) with zig 0.17.1's cc, held to its hash, which links it against
+  # glibc 2.31's symbols, so it runs on that glibc and every later one with nothing installed, x86-64-v2 at most; the
+  # runner's Vulkan headers, the loader opened at run time. A newer zig is a change of its own, as the NRO's image is
+  linux:
+    name: Linux x86-64 (zig cc)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env:
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      ZIG_URL: https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+      ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+    steps:
+      # The commit itself and its whole history, for the version tags the build describes itself from, as the NRO's
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SHA }}
+          fetch-depth: 0
+      - name: Name the builds
+        id: name
+        run: |
+          version=$(cat VERSION)
+          [[ $version =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || { echo "::error::VERSION holds \"$version\", not a version"; exit 1; }
+          echo "stem=$version-${SHA::7}" >> "$GITHUB_OUTPUT"
+      - name: Install zig and the Vulkan headers
+        run: |
+          set -euo pipefail
+          curl -sSfL -o "$RUNNER_TEMP/zig.tar.xz" "$ZIG_URL"
+          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          tar xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "ZIG=$RUNNER_TEMP/zig-x86_64-linux-0.17.1/zig" >> "$GITHUB_ENV"
+          sudo apt-get install -y -q libvulkan-dev > /dev/null
+          "$RUNNER_TEMP/zig-x86_64-linux-0.17.1/zig" version
+      - name: Build the program
+        run: make -f linux.mk -j"$(nproc)"
+      # No versioned glibc symbol newer than linux.mk's GLIBC, so an older system's glibc runs it
+      - name: Check the glibc it asks for
+        run: make -f linux.mk check
+      # The judge, the libc family and the clocks on the runner, as a desktop runs them: no window, no GPU
+      - name: Run quick all
+        run: |
+          set -euo pipefail
+          XDG_DATA_HOME="$RUNNER_TEMP/xdg" build-linux/amberlith quick all > "$RUNNER_TEMP/quick-all.log"
+          tail -n 2 "$RUNNER_TEMP/quick-all.log"
+      # The program names this commit, clean, as the NRO's version.h does: what a report from it opens with; and it is an
+      # x86-64 ELF
+      - name: Check the program names its commit
+        run: |
+          set -euo pipefail
+          hash=$(git describe --always --dirty --abbrev=7 --exclude='*')
+          case $hash in ''|*-dirty) echo "::error::the build names its commit \"$hash\""; exit 1 ;; esac
+          magic=$(head -c 7 build-linux/amberlith | od -An -tx1 | tr -d ' \n')
+          [ "$magic" = 7f454c46020101 ] || { echo "::error::build-linux/amberlith is no 64-bit ELF: it starts $magic"; exit 1; }
+          grep -aq "$hash" build-linux/amberlith || { echo "::error::build-linux/amberlith does not name $hash"; exit 1; }
+          cp build-linux/amberlith "amberlith-linux-x86_64-${{ steps.name.outputs.stem }}"
+      # Not zipped: the artifact is the program itself, named after it
+      - uses: actions/upload-artifact@v7
+        with:
+          path: amberlith-linux-x86_64-${{ steps.name.outputs.stem }}
+          archive: false
+          if-no-files-found: error
+
   # The judge, the screens and the tools' tests on the machine itself (docs/Build.md), and the tests of
   # .github/scripts: a nightly is published only when they pass
   # The GameCube's DOL (docs/GameCube.md) in devkitPro's devkitPPC container, held to its digest: devkitPPC's GCC
@@ -754,14 +815,14 @@ jobs:
       - name: Run them
         run: make -f host.mk -j"$(nproc)" host-run
 
-  # A pull request's NRO, APK, VPK, 3DSX, NDS, GBA ROM, SELF and package, PS4 eboot, linked from a comment on it that each run
+  # A pull request's NRO, APK, VPK, 3DSX, NDS, GBA ROM, SELF and package, PS4 eboot, Linux program, linked from a comment on it that each run
   # rewrites, as soon as they are built (.github/scripts/pr-builds.sh). A pull request from a fork gets a token that may not write, so it gets none
   links:
     name: Links to the builds
     if: >-
       !cancelled() && github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository
-    needs: [nro, apk, vpk, three-ds, nds, gba, ps3, ps2, ps1, gc, ps4]
+    needs: [nro, apk, vpk, three-ds, nds, gba, ps3, ps2, ps1, gc, ps4, linux]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:

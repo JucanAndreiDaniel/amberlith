@@ -84,6 +84,7 @@ none needs a person, a server or sound:
 | `net` | net | Java sockets on loopback, and names that never resolve, in Java and through bionic's resolver |
 | `jni` | jni | `JNI_OnLoad`, both bindings, `FindClass` from two kinds of thread, strings, exceptions, arrays, calls; what threads that ran native code leave when they end |
 | `framework` | framework, resources | the framework's Java API an app calls, and its resources: strings, plurals, typed values, binary XML, a layout, assets |
+| `pace` | soccost | only when named or in the cost mode (`costonly`, `costboth`): the cost probes a Linux desktop shares (`source/soccost.c`), with Android's own between them (`soccost_android.c`: KGSL, FastRPC, NNAPI, the display's rate and AAudio's bursts), and their export into the run's folder, as on a desktop ([The cost probes](Linux.md#the-cost-probes-and-what-they-export)); the CPU's props on xspe's `a64` |
 
 The Java cases report through the engine: each says it starts before its work and how it ended after, so a case
 that ends the process is the one the next launch skips. Headless/automated launches (`--es mode ...` or

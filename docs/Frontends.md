@@ -9,7 +9,7 @@
 * [A new frontend](#a-new-frontend)
 
 One program, built for each machine it asks: the NRO for the console, an ExeFS for the Switch 2, the APK for
-Android, the VPK for the Vita, the 3DSX for the 3DS, the NDS for the DS, the ROM for the GBA, the eboot.bin for the PS4, the SELF and its package for the PS3, the ELF for the PS2, the EXE for the PS1, the DOL for the GameCube, the host build for a PC. Each build is a frontend around one engine, and every frontend writes the same report, so a report from a
+Android, the VPK for the Vita, the 3DSX for the 3DS, the NDS for the DS, the ROM for the GBA, the eboot.bin for the PS4, the SELF and its package for the PS3, the ELF for the PS2, the EXE for the PS1, the DOL for the GameCube, a program for a Linux desktop, the host build for a PC. Each build is a frontend around one engine, and every frontend writes the same report, so a report from a
 machine and one from its emulator compare line by line ([The report](Report.md)).
 
 ## What the engine is
@@ -39,7 +39,7 @@ for its screens. It writes files with stdio; a machine with no file system gets 
 
 `source/platform.h` is all the engine asks of a machine beyond its C library:
 
-| What | Required | Console | Android | Vita | 3DS | DS | GBA | PS4 | PS3 | PS2 | PS1 | GameCube | Host |
+| What | Required | Console | Android | Vita | 3DS | DS | GBA | PS4 | PS3 | PS2 | PS1 | GameCube | Host, and the Linux desktop's |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `PlatformLog`, the machine's log | yes | the debug string service | logcat, tag `amberlith` | the kernel's `sceClibPrintf` | the kernel's debug string, `svcOutputDebugString` | no$gba's debug port (`nocashWrite`) | mGBA's debug registers, and the cartridge's SRAM | standard output, which the system's log takes | lv2's TTY, `sys_tty_write` | the EE's serial port (`sio_write`) | the BIOS's TTY, `putchar` A(3Ch) | the expansion interface's UART, and a USB Gecko in slot B | standard output |
 | `PlatformLogIsStandardOutput`, whether a case can read the log back | yes | no | no | no | no | no | no | no | no | no | no | no | yes |
@@ -90,14 +90,14 @@ the default. A frontend that names no cores spreads nothing: its cases run on th
 word changes nothing there, which its report says. The host build names four, so every pull request's build checks the split.
 The PS3 names two, the PPU's hardware threads, and its own suites ask them and the six SPUs
 ([On the PS3](PS3.md#its-cores)). The PS4 names those the system lets the program run on, as it answers
-([On the PS4](PS4.md#its-cores)).
+([On the PS4](PS4.md#its-cores)). The Linux desktop names the CPUs online.
 
 ## The frontends there are
 
 | Frontend | Source | Root | Families |
 |---|---|---|---|
 | The console (NRO) | `source/main.c`, `source/platform_switch.c` | `sdmc:/amberlith` | judge and cpu always; graphics, fs, net when no word names one; pad, kernel, pace, display, video, audio, service, game, libc, clocks and music when named |
-| Android (APK) | `android/src/main/cpp/frontend.c`, `platform_android.c`, the Java in `android/src/main/java` | the app's external files, `amberlith/` | judge always; libc, graphics, net, jni and framework when no word names one ([On Android](Android.md)) |
+| Android (APK) | `android/src/main/cpp/frontend.c`, `platform_android.c`, the Java in `android/src/main/java`, `source/soccost.c` | the app's external files, `amberlith/` | judge always; libc, graphics, net, jni and framework when no word names one; pace (the cost probes) when named or in the cost mode ([On Android](Android.md)) |
 | The Switch 2 (ExeFS) | `ounce/frontend.c`, `source/platform_switch.c` | `sdmc:/amberlith` | judge always; nvn (the `nvn` and `nvn2` suites) when no word names one; the Switch's cpu, kernel, display and service when named, for a runtime whose Switch 2 machine is its own ([The probe as a Switch 2 program](Ounce.md)) |
 | A mod of a game (`subsdk9`) | `mod/frontend.c`, `mod/start.c`, `mod/platform.c`, `mod/screen.c` | `sdmc:/amberlith` | the judge's selfcheck and support always; nvn (the `mod` suite and the `nvn` suite's looked up way, on the game's own driver) when no word names one; game and demo when named: the fractal zooms and the game family's game level through the game's NVN, the scene, the other levels and the other demos listed as skipped ([The probe as a mod of a game](Mod.md)) |
 | The Vita (VPK) | `vita/frontend.c`, `vita/platform_vita.c`, `vita/gxm.c` | `ux0:data/amberlith` | judge always; libc and graphics (the `gxm` suite) when no word names one ([On the Vita](Vita.md)) |
@@ -109,6 +109,7 @@ The PS3 names two, the PPU's hardware threads, and its own suites ask them and t
 | The PS2 (ELF) | `ps2/frontend.c`, `ps2/platform_ps2.c` | `mc0:/AMBERLITH` on the memory card | judge always, with the libc and clocks families' references and ps2autotests' alone; libc (the libc and system suites), clocks, cpu (the ps2autotests suite) and kernel (the ps2autotests-kernel and iop suites) when no word names one ([On the PS2](PS2.md)) |
 | The PS1 (EXE) | `ps1/frontend.c`, `ps1/platform_ps1.c`, `ps1/posix.c`, `ps1/start.S` | none: the report on the BIOS's TTY | the report alone, its mode `quick libc clocks cpu` compiled in: the judge's selfcheck and the references of its suites, then the libc suite, clocks and the ported programs of ps1-tests ([On the PS1](PS1.md)) |
 | The GameCube (DOL) | `gc/frontend.c`, `gc/platform_gc.c`, `gc/gccpu/`, `gc/gcoea/`, `gc/gchw/` | none: the report on the expansion interface's UART | the report alone, its mode `quick libc clocks cpu kernel` compiled in: the judge's selfcheck and the references of its suites, then the libc and system suites, clocks, and the Gekko's and the console's own suites, gccpu, gcoea and gchw ([On the GameCube](GameCube.md)) |
+| A Linux desktop (x86-64) | `desktop/frontend.c`, `desktop/linux.c`, `source/platform_host.c`, `source/soccost.c` | `$XDG_DATA_HOME/amberlith`, or `~/.local/share/amberlith` | judge always; libc (the libc, system and socket suites) and clocks when no word names one; pace (the cost probes, `soccost`) when named or in the cost mode ([On a Linux desktop](Linux.md)) |
 | Host | `source/host_main.c`, `source/platform_host.c` | none: `amberlith-host-report.jsonl` where it runs | the judge, the libc family and clocks, every time ([Build](Build.md#the-host-build)) |
 
 The console runs the libc family only when a word names it, so a run that names no family reports what it did

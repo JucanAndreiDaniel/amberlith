@@ -5,8 +5,8 @@
 </p>
 
 A test suite for consoles and their emulators, one engine built for each machine: the Switch (an NRO, an ExeFS for
-the Switch 2, a mod a game loads), Android, the Vita, the 3DS, the DS, the GBA, the PS4, the PS3, the PS2, the PS1
-and the GameCube. Every case works out the answer it expects, checks the one it got, and writes it to a report that can be
+the Switch 2, a mod a game loads), Android, the Vita, the 3DS, the DS, the GBA, the PS4, the PS3, the PS2, the PS1,
+the GameCube and a Linux desktop. Every case works out the answer it expects, checks the one it got, and writes it to a report that can be
 compared between two machines: a console and an emulator, or two builds of one emulator. No case needs a person to
 look at the screen.
 Beside its own cases it runs consoles' own test suites, ported, judged by what the console printed
@@ -33,6 +33,7 @@ file with its `.sha256`:
 | PS2 | `amberlith-ps2-<version>.elf`, `amberlith-ps2-<version>.iso` | ps2link or a loader, or an emulator; the ISO boots as a disc | [PS2](docs/PS2.md) |
 | PS1 | `amberlith-ps1-<version>.exe`, `amberlith-ps1-disc-<version>.zip` (CUE/BIN) | a loader, or an emulator; the CUE boots as a disc | [PS1](docs/PS1.md) |
 | GameCube | `amberlith-gc-<version>.dol` | a loader such as Swiss, or an emulator such as xspe | [GameCube](docs/GameCube.md) |
+| Linux x86-64 | `amberlith-linux-x86_64-<version>` | a terminal on a desktop with glibc 2.31 or later, a Steam Deck in Desktop Mode among them: `chmod +x` it, then `./amberlith-linux-x86_64-<version> quick all` | [Linux](docs/Linux.md) |
 
 Without a mode file the start screen asks what to run, and its L and R open the browser, where a person runs a suite,
 a single case or a demo at a time ([The browser](docs/UI.md)); `sdmc:/amberlith/mode` chooses instead
@@ -59,13 +60,14 @@ make -f ps3.mk                        # the SELF and its package, with PS3DEV se
 make -f ps2.mk                        # the ELF, with PS2DEV and PS2SDK set (docs/PS2.md)
 make -f ps1.mk PS1_TOOLCHAIN=...      # the EXE, with a mipsel toolchain (docs/PS1.md)
 make -f gc.mk                         # the DOL, with DEVKITPRO set and devkitPPC in it (docs/GameCube.md)
+make -f linux.mk                      # the Linux x86-64 program, with zig on the PATH (docs/Linux.md)
 make -f ounce.mk                      # the Switch 2 ExeFS, with DEVKITPRO set (docs/Ounce.md)
 make -f mod.mk                        # the mod a game loads, the same way (docs/Mod.md)
 make run EMULATOR=/path/to/emulator   # a quick run, started again after a crash
 ```
 
 See [Build](docs/Build.md), [Running it under an emulator](docs/Emulator.md),
-[Running it on Android](docs/Android.md) and [Frontends](docs/Frontends.md). Every document: [docs](docs/README.md).
+[Running it on Android](docs/Android.md), [On a Linux desktop](docs/Linux.md) and [Frontends](docs/Frontends.md). Every document: [docs](docs/README.md).
 
 ## Credits
 
