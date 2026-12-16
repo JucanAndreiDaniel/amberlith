@@ -185,6 +185,45 @@ class SyncXspeCostManifestTests(unittest.TestCase):
         self.assertIn("apicall:fastrpc:FASTRPC_IOCTL_INVOKE:cpu", by_id)
         self.assertIn("cost_model:cell-spu:prop:dispatch-overhead-ns", by_id)
 
+    def test_core_list_follows_the_files_cmake_it_includes(self):
+        # xspe's src/files.cmake as main has it: core/gfx's and core/audio's files.cmake included in the middle of
+        # XSPE_LISP, their files in their place, before set(XSPE_CORE ...)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            for rel in ("core/package.lisp", "core/gfx/gfx.lisp", "core/audio/audio.lisp", "core/shade.lisp",
+                        "core/cost.lisp", "core/gfx/bufplan.lisp", "core/contend.lisp"):
+                os.makedirs(os.path.dirname(os.path.join(src, rel)), exist_ok=True)
+                with open(os.path.join(src, rel), "w", encoding="utf-8") as f:
+                    f.write("(in-package :core)\n")
+            with open(os.path.join(src, "core", "gfx", "files.cmake"), "w", encoding="utf-8") as f:
+                f.write("list(APPEND XSPE_LISP\n    ${CMAKE_CURRENT_LIST_DIR}/gfx.lisp)\n")
+            with open(os.path.join(src, "core", "audio", "files.cmake"), "w", encoding="utf-8") as f:
+                f.write("list(APPEND XSPE_LISP\n    ${CMAKE_CURRENT_LIST_DIR}/audio.lisp)\n")
+            with open(os.path.join(src, "files.cmake"), "w", encoding="utf-8") as f:
+                f.write(
+                    "set(XSPE_LISP\n    ${CMAKE_CURRENT_LIST_DIR}/core/package.lisp)\n"
+                    "include(${CMAKE_CURRENT_LIST_DIR}/core/gfx/files.cmake)\n"
+                    "include(${CMAKE_CURRENT_LIST_DIR}/core/audio/files.cmake)\n"
+                    "list(APPEND XSPE_LISP\n    ${CMAKE_CURRENT_LIST_DIR}/core/shade.lisp\n"
+                    "    ${CMAKE_CURRENT_LIST_DIR}/core/cost.lisp)\n"
+                    "set(XSPE_CORE ${XSPE_LISP})\n"
+                )
+            os.makedirs(os.path.join(tmp, "tools"))
+            with open(os.path.join(tmp, "tools", "cost-manifest.lisp"), "w", encoding="utf-8") as f:
+                f.write("(in-package :core)\n")
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said):
+                files = sync_tool.collect_xspe_inputs(tmp)
+            rel = [os.path.relpath(p, tmp) for p in files]
+            self.assertEqual(
+                rel[:7],
+                ["src/core/package.lisp", "src/core/gfx/gfx.lisp", "src/core/audio/audio.lisp",
+                 "src/core/shade.lisp", "src/core/cost.lisp", "src/core/gfx/bufplan.lisp", "src/core/contend.lisp"],
+            )
+            self.assertEqual(rel[-1], "tools/cost-manifest.lisp")
+            # the extras this fake tree lacks are said, not skipped in silence
+            self.assertIn("lacks src/isa/x86/package.lisp", said.getvalue())
+
     def test_rejects_bad_schema_and_local_paths(self):
         with self.assertRaises(ValueError):
             sync_tool.validate_manifest({"schema": "wrong-v0", "probes": []})
