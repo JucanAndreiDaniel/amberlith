@@ -78,8 +78,9 @@ SHADER_OBJ  := $(BUILD)/shaders/blobs.o
 
 # host_main.c is the other build's entry point, and both define main, so sweeping the directory
 # would pick up two of them and fail the link; platform_host.c is the host's side of platform.h,
-# which platform_switch.c is here.
-HOSTONLY := source/host_main.c source/platform_host.c
+# which platform_switch.c is here; soccost.c is the cost probes of the Linux frontends (Android's
+# and the desktop's), over dlopen, futexes and the Vulkan loader, which the console has none of.
+HOSTONLY := source/host_main.c source/platform_host.c source/soccost.c
 CFILES   := $(filter-out $(HOSTONLY),$(foreach dir,$(SOURCES),$(wildcard $(dir)/*.c))) \
             $(NVNLAYER_SOURCES)
 OFILES   := $(patsubst %.c,$(BUILD)/%.o,$(CFILES)) $(SHADER_OBJ)
