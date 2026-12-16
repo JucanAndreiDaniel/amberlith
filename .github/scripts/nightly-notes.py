@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright 2026 Amberlith contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""A release's file names, title and notes: the NRO, the APK, the VPK, the 3DSX, the NDS, the GBA ROM, the PS3's SELF and package, the PS2's ELF, the PS1's EXE, the GameCube's DOL, the PS4's eboot and the two ExeFS folders, named after the version (and a
+"""A release's file names, title and notes: the NRO, the APK, the VPK, the 3DSX, the NDS, the GBA ROM, the PS3's SELF and package, the PS2's ELF, the PS1's EXE, the GameCube's DOL, the PS4's eboot, the Linux program and the two ExeFS folders, named after the version (and a
 nightly's after its commit too), with their sizes and SHA-256, where to read how to run them, what changed since the
 previous release, and where the source is, which the GPL asks for beside the binary. publish-builds.py beside it takes
 them for each nightly and each version.
@@ -17,7 +17,7 @@ import subprocess
 SERVER = "https://github.com"
 # What a release holds, in this order: the NRO, the APK, the VPK, the 3DSX, the NDS, the GBA ROM, the PS3's SELF,
 # package and disc image, the PS2's ELF and disc image, the PS1's EXE and disc (its CUE and BIN zipped), the
-# GameCube's DOL, the PS4's eboot and two ExeFS folders zipped, each with its checksum beside it in the form sha256sum -c reads; each kind's name before the
+# GameCube's DOL, the PS4's eboot, the Linux program (no ending) and two ExeFS folders zipped, each with its checksum beside it in the form sha256sum -c reads; each kind's name before the
 # version, its ending after it
 KINDS = {
     "nro": ("amberlith", ".nro"),
@@ -35,6 +35,7 @@ KINDS = {
     "ps1disc": ("amberlith-ps1-disc", ".zip"),
     "gc": ("amberlith-gc", ".dol"),
     "ps4": ("amberlith-ps4", ".bin"),
+    "linux": ("amberlith-linux-x86_64", ""),
     "ounce": ("amberlith-ounce", ".zip"),
     "mod": ("amberlith-mod", ".zip"),
 }
@@ -56,6 +57,10 @@ RUNS = {
     "ps1disc": "holds the EXE on a disc, a CUE and its BIN, whose SYSTEM.CNF boots it in a PS1 emulator such as xspe",
     "gc": "runs on a GameCube from a loader such as Swiss, and in a GameCube emulator such as xspe, which prints its report",
     "ps4": "the eboot.bin a PS4 with homebrew enabled starts from a loader, and a PS4 emulator such as xspe runs",
+    "linux": (
+        "runs from a terminal on an x86-64 Linux desktop with glibc 2.31 or later, a Steam Deck in Desktop Mode "
+        "among them, once made executable (chmod +x)"
+    ),
     "ounce": "holds an ExeFS folder, the probe as a Switch 2 program, which ScarletNX runs",
     "mod": (
         "holds an ExeFS folder, the probe as a mod of a game, in the game's mods folder on a console with Atmosphere, "
@@ -161,6 +166,7 @@ def download(url, sha, where, built):
                 ("ps1", "PS1"),
                 ("gc", "GameCube"),
                 ("ps4", "PS4"),
+                ("linux", "Linux"),
                 ("ounce", "Ounce"),
                 ("mod", "Mod"),
             )
@@ -276,6 +282,15 @@ def source(tree, built):
                 "names (GPL-3.0), and links its musl (MIT) from it."
             ]
             if "ps4" in kinds
+            else []
+        ),
+        *(
+            [
+                "- The Linux program was built with the zig release .github/workflows/build.yml names (MIT), whose "
+                "compiler-rt it holds, against glibc 2.31's symbols; it uses the system's glibc (LGPL-2.1) and "
+                "Vulkan loader at run time, neither in the file."
+            ]
+            if "linux" in kinds
             else []
         ),
         *(

@@ -11,6 +11,7 @@
 * [The DS's NDS](#the-dss-nds)
 * [The GBA ROM](#the-gba-rom)
 * [The PS3's SELF and package](#the-ps3s-self-and-package)
+* [The Linux program](#the-linux-program)
 * [The host build](#the-host-build)
 * [Commit messages](#commit-messages)
 
@@ -115,6 +116,16 @@ PS3DEV=$HOME/ps3dev make -f ps3.mk
 
 `build-ps3/amberlith.self` and `build-ps3/amberlith.pkg`, with ps3dev's release (the PPU's toolchain and PSL1GHT) in
 `PS3DEV`; which release, what the frontend gives itself and how it runs are in [On the PS3](PS3.md#build-it).
+
+## The Linux program
+
+```sh
+make -f linux.mk && make -f linux.mk check
+```
+
+`build-linux/amberlith`, an x86-64 program for a Linux desktop, linked by zig's cc against glibc 2.31's symbols and
+checked to ask for none newer; what it needs, how it runs on a desktop and a Steam Deck, and its cost probes' export
+are in [On a Linux desktop](Linux.md#build-it).
 
 ## The host build
 

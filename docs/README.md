@@ -33,8 +33,10 @@ New here? Start with [Build](./Build.md), then [the mode file](./ModeFile.md) an
   - **[On the PS2](./PS2.md)** - Amberlith's ELF and its disc, on a console and in an emulator such as xspe
   - **[On the PS1](./PS1.md)** - Amberlith's EXE and its disc, on a console and in an emulator such as xspe
   - **[On the GameCube](./GameCube.md)** - Amberlith's DOL, on a console and in an emulator such as xspe
+  - **[On a Linux desktop](./Linux.md)** - Amberlith's x86-64 program from a terminal, on a desktop and a Steam
+    Deck, and its cost probes' export for xspe
   - **[Frontends](./Frontends.md)** - one engine for the Switch, Android, the Vita, the 3DS, the DS, the GBA, the PS3,
-    the PS4, the PS2, the PS1, the GameCube and a PC, and how another fits
+    the PS4, the PS2, the PS1, the GameCube, a Linux desktop and a PC, and how another fits
   - **[On the console](./Console.md)** - the two modes, the screens and the buttons
   - **[The browser](./UI.md)** - a family, a suite, a case or a demo at a time, and the demos' HUD
   - **[The mode file](./ModeFile.md)** - the words that choose what runs

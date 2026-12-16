@@ -3,7 +3,7 @@
 name: Publish builds
 
 # The NRO, the APK, the VPK, the 3DSX, the NDS, the GBA ROM, the PS3's SELF and package, the PS2's ELF, the PS1's EXE,
-# the GameCube's DOL, the PS4's eboot and the two ExeFS zips as a release (.github/scripts/publish-builds.py, docs/Releases.md): a push to main whose Build run passed becomes the prerelease nightly-<date>-<commit>, the newest
+# the GameCube's DOL, the PS4's eboot, the Linux program and the two ExeFS zips as a release (.github/scripts/publish-builds.py, docs/Releases.md): a push to main whose Build run passed becomes the prerelease nightly-<date>-<commit>, the newest
 # 30 kept, and the prerelease "nightly" takes its files and notes; a version tag (v...) whose run passed becomes that
 # version's release, the latest. Each file is named after the version, a nightly's after the commit too. A pull
 # request's builds are not published: they stay its run's artifacts. Nothing of a pull request runs here: the checkout
@@ -177,6 +177,15 @@ jobs:
         with:
           name: amberlith-ps4-${{ steps.plan.outputs.stem }}.bin
           path: artifacts/amberlith-ps4-${{ steps.plan.outputs.stem }}.bin
+          run-id: ${{ steps.plan.outputs.run }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          skip-decompress: true
+      - name: Download the Linux program
+        if: steps.plan.outputs.run
+        uses: actions/download-artifact@v8
+        with:
+          name: amberlith-linux-x86_64-${{ steps.plan.outputs.stem }}
+          path: artifacts/amberlith-linux-x86_64-${{ steps.plan.outputs.stem }}
           run-id: ${{ steps.plan.outputs.run }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           skip-decompress: true
