@@ -112,6 +112,33 @@ int main(void) {
         Fail("CostMbpsToFsPerByte failed");
     }
 
+    /* The x86 cost model each core takes, as xspe's XSPE_COST_CPU=auto takes it: the Steam Deck's
+     * VanGogh (Zen 2), a Ryzen 5 7500F (Zen 4), a Ryzen 7 5825U (Zen 3), an i5-9400 (Coffee
+     * Lake), a Raptor Lake, and a Haswell and a VIA, which no xspe model is of */
+    static const struct {
+        const char *vendor;
+        uint32_t family;
+        uint32_t model;
+        const char *want;
+    } X86[] = {
+        { "AuthenticAMD", 0x17u, 0x90u, "znver2" }, { "AuthenticAMD", 0x19u, 0x61u, "znver4" },
+        { "AuthenticAMD", 0x19u, 0x50u, "znver3" }, { "GenuineIntel", 6u, 0x9eu, "skl" },
+        { "GenuineIntel", 6u, 0xb7u, "rpl" },       { "AuthenticAMD", 0x17u, 0x18u, "znver1" },
+        { "AuthenticAMD", 0x1au, 0x44u, "znver5" }, { "GenuineIntel", 6u, 0x3cu, "generic-cpu" },
+        { "CentaurHauls", 6u, 0x0fu, "generic-cpu" },
+    };
+    for (size_t i = 0u; i < sizeof(X86) / sizeof(X86[0]); ++i) {
+        char from[192];
+        const char *got = CostExportX86Model(X86[i].vendor, X86[i].family, X86[i].model, from,
+                                             sizeof(from));
+        if (got == NULL || strcmp(got, X86[i].want) != 0 || strstr(from, X86[i].vendor) == NULL) {
+            fprintf(stderr, "%s family 0x%x model 0x%x: %s (%s), want %s\n", X86[i].vendor,
+                    (unsigned)X86[i].family, (unsigned)X86[i].model, got != NULL ? got : "NULL",
+                    from, X86[i].want);
+            Fail("CostExportX86Model gave another model");
+        }
+    }
+
     /* Verify synced xspe cost-manifest tables compiled into every Amberlith executable */
     if (strcmp(CostExportManifestSchema(), "xspe-cost-manifest-v1") != 0 ||
         CostExportManifestDomainCount() < 10u || CostExportManifestProbeCount() < 50u) {
@@ -274,6 +301,64 @@ int main(void) {
     free(uni_lisp);
     remove(uni_json_path);
     remove(uni_lisp_path);
+
+    /* A desktop's profile: the CPU's xspe model named, the GPU's props and vkcost fits given to
+     * the model xspe's table resolves for the Vulkan device when the file loads */
+    CostProfile desk;
+    memset(&desk, 0, sizeof(desk));
+    desk.target = COST_TARGET_LINUX;
+    desk.slug = "linux-amd-custom-apu-0405";
+    desk.hardware_model = "AMD Custom APU 0405 (Jupiter, 8x@3500MHz, AMD Custom GPU 0405 (RADV VANGOGH))";
+    desk.driver = "linux+vulkan";
+    desk.amberlith_version = "1.32.0";
+    desk.cpu_cores = 8u;
+    desk.gpu_ok = true;
+    desk.metric_count = 1u;
+    desk.metrics[0] = (CostMetric){ .domain = "gpu", .name = "vk_ts_copy_1m", .unit = "ns",
+                                    .median = 9000.0, .sample_count = 1u, .ok = true };
+    desk.cpu_model = "znver2";
+    desk.cpu_model_from = "CPUID AuthenticAMD family 0x17 model 0x90 -> -march=native znver2 -> model znver2";
+    desk.gpu_vendor_id = 0x1002u;
+    desk.gpu_device_id = 0x163fu;
+    desk.gpu_name = "AMD Custom GPU 0405 (RADV VANGOGH)";
+    desk.prop_count = 2u;
+    desk.props[0] = (CostModelProp){ "znver2", ":l1-hit-ps", 1100u };
+    desk.props[1] = (CostModelProp){ COST_MODEL_VK_DEVICE, ":vk-submit-wait-ns", 60000u };
+    desk.vkfit_count = 2u;
+    desk.vkfits[0] = (CostVkFit){ .command = "vkCmdCopyBuffer", .group = "src device-local",
+                                  .gpu = true, .points = 2u, .resid = 0.01, .term_count = 2u,
+                                  .terms = { { "a", 61.5, 16.6 }, { "bytes", 0.00175, 0.0005 } } };
+    desk.vkfits[1] = (CostVkFit){ .command = "vkWaitForFences", .group = "submit+wait round trip",
+                                  .gpu = false, .points = 1u, .term_count = 1u,
+                                  .terms = { { "a", 60000.0, 120.0 } } };
+    const char *desk_json_path = "build-host/test-cost-desk.json";
+    const char *desk_lisp_path = "build-host/test-xspe-cost-desk.lisp";
+    if (!CostExportWriteJson(desk_json_path, &desk) || !CostExportWriteLisp(desk_lisp_path, &desk)) {
+        Fail("CostExportWrite*(desktop) failed");
+    }
+    char *desk_json = ReadWhole(desk_json_path);
+    char *desk_lisp = ReadWhole(desk_lisp_path);
+    if (strstr(desk_json, "\"target\": \"linux\"") == NULL ||
+        strstr(desk_json, "\"cpu_model\": \"znver2\"") == NULL ||
+        strstr(desk_json, "\"device_id\": \"0x163f\"") == NULL ||
+        strstr(desk_json, "\"command\": \"vkCmdCopyBuffer\"") == NULL) {
+        Fail("Desktop JSON missing the models or the vkcost fits");
+    }
+    if (strstr(desk_lisp, ":cpu-model znver2") == NULL ||
+        strstr(desk_lisp, "(funcall f #x1002 #x163f \"AMD Custom GPU 0405 (RADV VANGOGH)\")") == NULL ||
+        strstr(desk_lisp, "(patch-prop 'znver2 :l1-hit-ps 1100)") == NULL ||
+        strstr(desk_lisp, "(patch-prop gpu :vk-submit-wait-ns 60000)") == NULL ||
+        strstr(desk_lisp, "(patch-vk \"vkCmdCopyBuffer\" \"src device-local\"\n"
+                          "                '(:points 2 :resid 0.010 :terms ((:a 61.5 16.6) "
+                          "(:bytes 0.00175 0.0005))) nil)") == NULL ||
+        strstr(desk_lisp, "nil '(:points 1 :resid 0.000 :terms ((:a 60000 120))))") == NULL) {
+        Fail("Desktop Lisp missing the parent models or the vkcost fits");
+    }
+    CheckParensBalanced(desk_lisp);
+    free(desk_json);
+    free(desk_lisp);
+    remove(desk_json_path);
+    remove(desk_lisp_path);
 
     remove(json_path);
     remove(lisp_path);

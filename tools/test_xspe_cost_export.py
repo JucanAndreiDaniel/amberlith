@@ -440,6 +440,21 @@ class XspeCostExportTests(unittest.TestCase):
                 rc = tool.main([rep])
             self.assertEqual(rc, 1)
 
+    def test_cli_refuses_a_desktop_soccost_report_by_its_target(self):
+        # a Linux desktop's soccost run writes its own export; the Android mirror says so, naming the target
+        linux = ANDROID_SOCCOST_REPORT.replace("target=android; slug=android-sm6115", "target=linux; slug=linux-x")
+        with tempfile.TemporaryDirectory() as tmp:
+            rep = os.path.join(tmp, "report.jsonl")
+            with open(rep, "w", encoding="utf-8") as f:
+                f.write(linux)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = tool.main([rep, "--out-dir", os.path.join(tmp, "out")])
+            self.assertEqual(rc, 1)
+            self.assertIn("target=linux", err.getvalue())
+            self.assertIn("target=android's export alone", err.getvalue())
+            self.assertFalse(os.path.exists(os.path.join(tmp, "out")))
+
 
 if __name__ == "__main__":
     unittest.main()

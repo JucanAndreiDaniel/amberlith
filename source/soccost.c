@@ -1,16 +1,17 @@
 // SPDX-FileCopyrightText: Copyright 2026 Amberlith contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-/* Universal Android all-subsystems hardware cost-calibration suite (`soccost`).
+/* The hardware cost probes every Linux frontend shares (`soccost`, soccost.h): Android's and the
+ * desktop's.
  *
- * Auto-discovers SoC identity, CPU big/mid/little clusters, GPU (KGSL / Vulkan), NPU/DSP
- * (Hexagon FastRPC / Android NNAPI), app-private storage, OS/IPC synchronisation primitives,
- * and display/audio parameters at runtime on any Android device with zero per-device tables.
- * Emits structured `type: "metric"` JSONL lines and exports zero-PII `cost_profile.json` and
- * `xspe-cost-android-<soc>.lisp` directly into the Amberlith run directory. */
+ * Auto-discovers the CPU's clusters, its timers, caches and memory, a cacheline between two
+ * cores, the GPU through the Vulkan loader (vkcost's way for the GPU's own time: timestamps
+ * around N commands, less an empty pair's), files, and the kernel's waits, at run time with no
+ * per-device table. Emits structured `type: "metric"` JSONL lines and exports zero-PII
+ * `cost_profile.json`, `xspe-cost-<slug>.lisp` and vkcost's `fits.csv` into the run's folder.
+ * What only one machine has runs from its SocCostPlatform's hooks. */
 
 #define _GNU_SOURCE
-#define VK_USE_PLATFORM_ANDROID_KHR 1
 #define VK_NO_PROTOTYPES 1
 
 #include "soccost.h"
@@ -20,7 +21,6 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/futex.h>
-#include <linux/ioctl.h>
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
@@ -29,26 +29,29 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/auxv.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/system_properties.h>
 #include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
+
+#if defined(__aarch64__)
+#include <sys/auxv.h>
+#endif
+#if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#include <x86intrin.h>
+#endif
 
 #include "costexport.h"
 #include "report.h"
 #include "runner.h"
 
-#define SOC_SUITE "soccost"
 #define SOC_MAX_CPUS 32u
 #define SOC_MAX_CLUSTERS 4u
-#define SOC_RUNS 5u
 
 /* ---- Hardware topology ---- */
 
@@ -63,16 +66,18 @@ typedef struct {
 } CpuCluster;
 
 typedef struct {
+    const SocCostPlatform *platform;
     char run_dir[RUNNER_PATH_MAX];
-    float display_refresh_hz;
 
     char soc_model[64];
-    char platform[64];
+    char platform_name[64];
     char hardware[64];
     char slug[64];
     char hw_label[192];
     char driver_label[96];
     char gpu_name[128];
+    uint32_t gpu_vendor_id;
+    uint32_t gpu_device_id;
 
     uint32_t online_cpus;
     uint32_t cluster_count;
@@ -82,10 +87,7 @@ typedef struct {
     bool has_lse;
     uint64_t cntfrq_hz;
 
-    bool has_kgsl;
     bool has_vulkan;
-    bool has_fastrpc;
-    bool has_nnapi;
 
     double peak_ram_read_mbps;
     double peak_ram_write_mbps;
@@ -107,17 +109,30 @@ typedef struct {
 
 static SocCostState g_soc;
 
-void AndroidSocCostSetContext(const char *run_dir, float display_refresh_hz) {
-    memset(&g_soc, 0, sizeof(g_soc));
-    if (run_dir != NULL) {
-        snprintf(g_soc.run_dir, sizeof(g_soc.run_dir), "%s", run_dir);
+void SocCostGpuOk(void) {
+    g_soc.profile.gpu_ok = true;
+}
+
+/* The model a cluster's props calibrate: "<cpu model>-<cluster>", or the CPU's own model when the
+ * cluster is the whole CPU */
+static void ClusterModel(char *out, size_t out_size, const CpuCluster *cl) {
+    if (g_soc.cluster_count == 1u) {
+        snprintf(out, out_size, "%s", g_soc.platform->cpu_model);
+        return;
     }
-    g_soc.display_refresh_hz = display_refresh_hz;
+    snprintf(out, out_size, "%s-%s", g_soc.platform->cpu_model, cl->name);
+}
+
+/* A bufplan :rates key over the platform's memory word, "(:cpu :read :lpddr)" */
+static void MemoryRate(const char *op, double mbps) {
+    char key[64];
+    snprintf(key, sizeof(key), "(:cpu :%s :%s)", op, g_soc.platform->memory);
+    SocCostAddRate(key, CostMbpsToFsPerByte(mbps));
 }
 
 /* ---- Time & stats helpers ---- */
 
-static uint64_t NowNs(void) {
+uint64_t SocCostNowNs(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return 0u;
@@ -125,14 +140,14 @@ static uint64_t NowNs(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-static uint64_t NsToUs(double ns) {
+uint64_t SocCostNsToUs(double ns) {
     if (!(ns > 0.0)) {
         return 0u;
     }
     return (uint64_t)(ns / 1000.0 + 0.5);
 }
 
-static uint64_t RoundPosU64(double v) {
+uint64_t SocCostRoundPosU64(double v) {
     if (!(v > 0.0)) {
         return 0u;
     }
@@ -144,7 +159,7 @@ static uint64_t RoundPosU64(double v) {
     return out > 0u ? out : 1u;
 }
 
-static double MedianN(const double *vals, uint32_t n) {
+double SocCostMedianN(const double *vals, uint32_t n) {
     if (n == 0u) {
         return 0.0;
     }
@@ -167,7 +182,7 @@ static double MedianN(const double *vals, uint32_t n) {
     return tmp[n / 2u];
 }
 
-static double MaxN(const double *vals, uint32_t n) {
+double SocCostMaxN(const double *vals, uint32_t n) {
     double hi = 0.0;
     for (uint32_t i = 0u; i < n; ++i) {
         if (vals[i] > hi) {
@@ -187,7 +202,7 @@ static uint32_t Fnv1aBytes(const void *data, size_t len) {
     return h;
 }
 
-static void SanitizeToken(char *s) {
+void SocCostSanitizeToken(char *s) {
     if (s == NULL) {
         return;
     }
@@ -199,21 +214,6 @@ static void SanitizeToken(char *s) {
             *s = '?';
         }
     }
-}
-
-static bool ReadSysprop(const char *key, char *out, size_t out_size) {
-    char tmp[PROP_VALUE_MAX];
-    memset(tmp, 0, sizeof(tmp));
-    const int n = __system_property_get(key, tmp);
-    if (n > 0) {
-        SanitizeToken(tmp);
-        snprintf(out, out_size, "%s", tmp);
-        return true;
-    }
-    if (out_size > 0u) {
-        out[0] = '\0';
-    }
-    return false;
 }
 
 static bool ReadSysfsU32(const char *path, uint32_t *out) {
@@ -239,7 +239,7 @@ static bool ReadSysfsU32(const char *path, uint32_t *out) {
 
 /* ---- Profile recording helpers ---- */
 
-static void RecordMetric(const char *domain, const char *name, const char *unit, uint32_t bytes,
+void SocCostRecordMetric(const char *domain, const char *name, const char *unit, uint32_t bytes,
                          const double *samples, uint32_t sample_count, double median, double mbps,
                          bool has_fnv1a, uint32_t fnv1a, bool ok, const char *manifest_id) {
     CostMetric m;
@@ -276,7 +276,7 @@ static void RecordMetric(const char *domain, const char *name, const char *unit,
     }
 }
 
-static void AddProp(const char *model, const char *prop, uint64_t value) {
+void SocCostAddProp(const char *model, const char *prop, uint64_t value) {
     if (value == 0u || g_soc.profile.prop_count >= COST_PROPS_MAX) {
         return;
     }
@@ -290,7 +290,7 @@ static void AddProp(const char *model, const char *prop, uint64_t value) {
     };
 }
 
-static void AddRate(const char *key_lisp, uint64_t fs_value) {
+void SocCostAddRate(const char *key_lisp, uint64_t fs_value) {
     if (fs_value == 0u || g_soc.profile.rate_count >= COST_RATES_MAX) {
         return;
     }
@@ -308,7 +308,7 @@ static void AddRate(const char *key_lisp, uint64_t fs_value) {
     };
 }
 
-static void AddApiCall(const char *api, const char *command, const char *kind, uint64_t cpu_ns,
+void SocCostAddApiCall(const char *api, const char *command, const char *kind, uint64_t cpu_ns,
                        uint64_t p99_ns) {
     if (cpu_ns == 0u || g_soc.profile.apicall_count >= COST_APICALLS_MAX) {
         return;
@@ -376,16 +376,50 @@ static bool PinToClusterCore(const CpuCluster *cl, int *out_cpu) {
 }
 /* Brief 25 ms busy warmup on the pinned core so schedutil ramps to peak OPP. */
 static void WarmupCore(void) {
-    const uint64_t deadline = NowNs() + 25000000ULL;
+    const uint64_t deadline = SocCostNowNs() + 25000000ULL;
     volatile uint64_t sink = 0x123456789abcdef0ULL;
     uint64_t x = sink;
-    while (NowNs() < deadline) {
+    while (SocCostNowNs() < deadline) {
         for (uint32_t i = 0u; i < 4096u; ++i) {
             x = x * 6364136223846793005ULL + 1442695040888963407ULL;
         }
     }
     sink = x;
 }
+
+/* ---- The x86-64 cost model of xspe's this core takes ---- */
+
+#if defined(__x86_64__) || defined(__i386__)
+const char *SocCostX86Model(char *from, size_t from_size) {
+    unsigned int eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    char vendor[13];
+    memset(vendor, 0, sizeof(vendor));
+    if (__get_cpuid(0u, &eax, &ebx, &ecx, &edx) == 0) {
+        snprintf(from, from_size, "CPUID leaf 0 unanswered -> generic (core's generic-cpu)");
+        return "generic-cpu";
+    }
+    memcpy(vendor, &ebx, 4u);
+    memcpy(vendor + 4, &edx, 4u);
+    memcpy(vendor + 8, &ecx, 4u);
+    if (__get_cpuid(1u, &eax, &ebx, &ecx, &edx) == 0) {
+        snprintf(from, from_size, "CPUID %s, leaf 1 unanswered -> generic (core's generic-cpu)",
+                 vendor);
+        return "generic-cpu";
+    }
+    /* The display family and model, as both vendors' manuals compose them */
+    const uint32_t base_family = (eax >> 8) & 0xfu;
+    const uint32_t family = base_family == 0xfu ? base_family + ((eax >> 20) & 0xffu) : base_family;
+    const uint32_t model = (base_family == 0xfu || base_family == 6u)
+                               ? (((eax >> 16) & 0xfu) << 4) | ((eax >> 4) & 0xfu)
+                               : (eax >> 4) & 0xfu;
+    return CostExportX86Model(vendor, family, model, from, from_size);
+}
+#else
+const char *SocCostX86Model(char *from, size_t from_size) {
+    snprintf(from, from_size, "not an x86 processor");
+    return NULL;
+}
+#endif
 
 /* ---- Subsystem 0: Auto-discovery of SoC & CPU clusters ---- */
 
@@ -416,16 +450,18 @@ static void ParseCpuInfo(uint32_t impls[SOC_MAX_CPUS], uint32_t parts[SOC_MAX_CP
 }
 
 static void DiscoverTopology(void) {
-    ReadSysprop("ro.soc.model", g_soc.soc_model, sizeof(g_soc.soc_model));
-    ReadSysprop("ro.board.platform", g_soc.platform, sizeof(g_soc.platform));
-    ReadSysprop("ro.hardware", g_soc.hardware, sizeof(g_soc.hardware));
+    g_soc.platform->identify(g_soc.soc_model, sizeof(g_soc.soc_model), g_soc.platform_name,
+                             sizeof(g_soc.platform_name), g_soc.hardware, sizeof(g_soc.hardware));
+    SocCostSanitizeToken(g_soc.soc_model);
+    SocCostSanitizeToken(g_soc.platform_name);
+    SocCostSanitizeToken(g_soc.hardware);
 
     const char *raw_soc = g_soc.soc_model[0] != '\0'
                               ? g_soc.soc_model
-                              : (g_soc.platform[0] != '\0' ? g_soc.platform : g_soc.hardware);
+                              : (g_soc.platform_name[0] != '\0' ? g_soc.platform_name : g_soc.hardware);
     char soc_part[48];
     CostExportSlug(soc_part, sizeof(soc_part), raw_soc != NULL && raw_soc[0] != '\0' ? raw_soc : "soc");
-    snprintf(g_soc.slug, sizeof(g_soc.slug), "android-%s", soc_part);
+    snprintf(g_soc.slug, sizeof(g_soc.slug), "%s-%s", g_soc.platform->slug_prefix, soc_part);
 
     long ncpu = sysconf(_SC_NPROCESSORS_CONF);
     if (ncpu <= 0) {
@@ -544,7 +580,7 @@ static void DiscoverTopology(void) {
     char topo[256];
     int at = snprintf(topo, sizeof(topo), "soc=%s; platform=%s; cpus=%u; clusters=%u; lse=%d; cntfrq_hz=%" PRIu64,
                       g_soc.soc_model[0] != '\0' ? g_soc.soc_model : "unknown",
-                      g_soc.platform[0] != '\0' ? g_soc.platform : "unknown",
+                      g_soc.platform_name[0] != '\0' ? g_soc.platform_name : "unknown",
                       (unsigned)g_soc.online_cpus, (unsigned)g_soc.cluster_count,
                       g_soc.has_lse ? 1 : 0, g_soc.cntfrq_hz);
     for (uint32_t k = 0u; k < g_soc.cluster_count && at > 0 && (size_t)at < sizeof(topo); ++k) {
@@ -558,8 +594,30 @@ static void DiscoverTopology(void) {
 
 /* ---- Subsystem 1: A64 / CPU per-cluster micro-probes ---- */
 
+/* The processor's own counter beside clock_gettime: CNTVCT_EL0 on A64, the TSC on x86; a
+ * processor with neither times clock_gettime alone. */
+#if defined(__aarch64__)
+#define SOC_COUNTER_CASE "A64 CNTVCT_EL0 timer frequency and clock_gettime overhead"
+#define SOC_COUNTER_METRIC "cntvct_read_ns"
+#define SOC_COUNTER_PROP ":cntvct-read-ps"
+static uint64_t ReadCounter(void) {
+    uint64_t v = 0u;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+#elif defined(__x86_64__) || defined(__i386__)
+#define SOC_COUNTER_CASE "x86 TSC read (RDTSC) and clock_gettime overhead"
+#define SOC_COUNTER_METRIC "tsc_read_ns"
+#define SOC_COUNTER_PROP ":tsc-read-ps"
+static uint64_t ReadCounter(void) {
+    return (uint64_t)__rdtsc();
+}
+#else
+#define SOC_COUNTER_CASE "clock_gettime overhead"
+#endif
+
 static void ProbeTimerOverhead(void) {
-    static const char *const NAME = "A64 CNTVCT_EL0 timer frequency and clock_gettime overhead";
+    static const char *const NAME = SOC_COUNTER_CASE;
     if (!ReportStart(SOC_SUITE, NAME)) {
         return;
     }
@@ -569,48 +627,55 @@ static void ProbeTimerOverhead(void) {
     uint64_t sink = 0u;
 
     for (uint32_t r = 0u; r < SOC_RUNS; ++r) {
-        const uint64_t t0 = NowNs();
+        const uint64_t t0 = SocCostNowNs();
         struct timespec ts;
         for (uint32_t i = 0u; i < ITERS; ++i) {
             (void)clock_gettime(CLOCK_MONOTONIC, &ts);
             sink ^= (uint64_t)ts.tv_nsec;
         }
-        const uint64_t t1 = NowNs();
+        const uint64_t t1 = SocCostNowNs();
         cg_samples[r] = (double)(t1 - t0) / (double)ITERS;
-
-        const uint64_t c0 = NowNs();
-#if defined(__aarch64__)
+        cnt_samples[r] = 0.0;
+#if defined(SOC_COUNTER_METRIC)
+        const uint64_t c0 = SocCostNowNs();
         for (uint32_t i = 0u; i < ITERS; ++i) {
-            uint64_t v = 0u;
-            __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
-            sink ^= v;
+            sink ^= ReadCounter();
         }
-#else
-        for (uint32_t i = 0u; i < ITERS; ++i) {
-            sink += i;
-        }
-#endif
-        const uint64_t c1 = NowNs();
+        const uint64_t c1 = SocCostNowNs();
         cnt_samples[r] = (double)(c1 - c0) / (double)ITERS;
+#endif
     }
 
-    const double cg_med = MedianN(cg_samples, SOC_RUNS);
-    const double cnt_med = MedianN(cnt_samples, SOC_RUNS);
+    const double cg_med = SocCostMedianN(cg_samples, SOC_RUNS);
+    const double cnt_med = SocCostMedianN(cnt_samples, SOC_RUNS);
     const bool ok = g_soc.cntfrq_hz > 0u && cg_med > 0.0;
+    const char *const cpu = g_soc.platform->cpu_model;
 
-    RecordMetric("timer_wait", "clock_gettime_ns", "ns", 0u, cg_samples, SOC_RUNS, cg_med, 0.0,
+    SocCostRecordMetric("timer_wait", "clock_gettime_ns", "ns", 0u, cg_samples, SOC_RUNS, cg_med, 0.0,
                  false, 0u, ok, NULL);
-    RecordMetric("timer_wait", "cntvct_read_ns", "ns", 0u, cnt_samples, SOC_RUNS, cnt_med, 0.0,
-                 false, 0u, ok, NULL);
-    AddProp("a64", ":cntfrq-hz", g_soc.cntfrq_hz);
-    AddProp("a64", ":cntvct-read-ps", RoundPosU64(cnt_med * 1000.0));
-    AddProp("a64", ":clock-gettime-ns", RoundPosU64(cg_med));
+#if defined(SOC_COUNTER_METRIC)
+    SocCostRecordMetric("timer_wait", SOC_COUNTER_METRIC, "ns", 0u, cnt_samples, SOC_RUNS, cnt_med,
+                        0.0, false, 0u, ok, NULL);
+#endif
+#if defined(__aarch64__)
+    SocCostAddProp(cpu, ":cntfrq-hz", g_soc.cntfrq_hz);
+#endif
+#if defined(SOC_COUNTER_PROP)
+    SocCostAddProp(cpu, SOC_COUNTER_PROP, SocCostRoundPosU64(cnt_med * 1000.0));
+#endif
+    SocCostAddProp(cpu, ":clock-gettime-ns", SocCostRoundPosU64(cg_med));
 
     char detail[192];
+#if defined(__aarch64__)
     snprintf(detail, sizeof(detail),
              "CNTFRQ_EL0=%" PRIu64 " Hz; cntvct=%.2f ns; clock_gettime=%.2f ns (sink=0x%" PRIx64 ")",
              g_soc.cntfrq_hz, cnt_med, cg_med, sink & 0xffffu);
-    ReportCaseTimeFrom(SOC_SUITE, NAME, CHECK_EXACT, REPORT_FROM_SPEC, ok, detail, NsToUs(cg_med));
+#else
+    snprintf(detail, sizeof(detail),
+             "counter read=%.2f ns; clock_gettime=%.2f ns (sink=0x%" PRIx64 ")", cnt_med, cg_med,
+             sink & 0xffffu);
+#endif
+    ReportCaseTimeFrom(SOC_SUITE, NAME, CHECK_EXACT, REPORT_FROM_SPEC, ok, detail, SocCostNsToUs(cg_med));
 }
 
 static uint64_t BenchAluLat(uint32_t loops) {
@@ -1130,7 +1195,7 @@ static bool BenchPointerChaseSeries(uint8_t *arena, size_t bytes, uint32_t steps
         }
     }
     for (uint32_t r = 0u; r < SOC_RUNS; ++r) {
-        const uint64_t t0 = NowNs();
+        const uint64_t t0 = SocCostNowNs();
         for (uint32_t i = 0u; i < steps; i += 8u) {
             p = (void **)*p;
             p = (void **)*p;
@@ -1141,7 +1206,7 @@ static bool BenchPointerChaseSeries(uint8_t *arena, size_t bytes, uint32_t steps
             p = (void **)*p;
             p = (void **)*p;
         }
-        const uint64_t t1 = NowNs();
+        const uint64_t t1 = SocCostNowNs();
         out_samples[r] = (double)(t1 - t0) / (double)steps;
     }
     if (out_hash != NULL) {
@@ -1187,6 +1252,17 @@ static void ProbeClusterCpu(uint32_t cluster_idx) {
     if (!ReportStart(SOC_SUITE, case_name)) {
         return;
     }
+#if !defined(__aarch64__)
+    {
+        char msg[192];
+        snprintf(msg, sizeof(msg),
+                 "the ALU, NEON, branch and CAS micro-probes are A64 code; this processor's "
+                 "instructions are priced by xspe's %s model",
+                 g_soc.platform->cpu_model);
+        ReportSkip(SOC_SUITE, case_name, REPORT_REASON_UNAVAILABLE, msg);
+        return;
+    }
+#endif
 
     int active_cpu = -1;
     if (!PinToClusterCore(cl, &active_cpu)) {
@@ -1225,182 +1301,182 @@ static void ProbeClusterCpu(uint32_t cluster_idx) {
     }
 
     for (uint32_t r = 0u; r < SOC_RUNS; ++r) {
-        uint64_t t0 = NowNs();
+        uint64_t t0 = SocCostNowNs();
         const uint64_t h_alu = BenchAluLat(ALU_LOOPS);
-        uint64_t t1 = NowNs();
+        uint64_t t1 = SocCostNowNs();
         alu_lat[r] = (double)(t1 - t0) / (double)(ALU_LOOPS * 16u);
         if (r == 0u) ref_alu = h_alu; else if (h_alu != ref_alu) exact = false;
 
-        t0 = NowNs();
+        t0 = SocCostNowNs();
         const uint64_t h_tp = BenchAluTput(ALU_LOOPS);
-        t1 = NowNs();
+        t1 = SocCostNowNs();
         alu_tput[r] = (double)(t1 - t0) / (double)(ALU_LOOPS * 16u);
         if (h_tp == 0xdeadbeefULL) exact = false;
 
-        t0 = NowNs();
+        t0 = SocCostNowNs();
         const uint64_t h_bf = BenchBitfieldLat(BF_LOOPS);
-        t1 = NowNs();
+        t1 = SocCostNowNs();
         bf_lat[r] = (double)(t1 - t0) / (double)(BF_LOOPS * 8u);
         if (h_bf == 0u) exact = false;
 
-        t0 = NowNs();
+        t0 = SocCostNowNs();
         const uint64_t h_mul = BenchMulLat(MUL_LOOPS);
-        t1 = NowNs();
+        t1 = SocCostNowNs();
         mul_lat[r] = (double)(t1 - t0) / (double)(MUL_LOOPS * 8u);
         if (r == 0u) ref_mul = h_mul; else if (h_mul != ref_mul) exact = false;
 
-        t0 = NowNs();
+        t0 = SocCostNowNs();
         const uint64_t h_ud = BenchUdivLat(DIV_LOOPS);
-        t1 = NowNs();
+        t1 = SocCostNowNs();
         udiv_lat[r] = (double)(t1 - t0) / (double)(DIV_LOOPS * 4u);
         if (r == 0u) ref_udiv = h_ud; else if (h_ud != ref_udiv) exact = false;
 
-        t0 = NowNs();
+        t0 = SocCostNowNs();
         const int64_t h_sd = BenchSdivLat(DIV_LOOPS);
-        t1 = NowNs();
+        t1 = SocCostNowNs();
         sdiv_lat[r] = (double)(t1 - t0) / (double)(DIV_LOOPS * 4u);
         if (h_sd == 0) exact = false;
 
-        t0 = NowNs();
+        t0 = SocCostNowNs();
         const uint64_t h_cs = BenchCselRandom(BR_ITERS);
-        t1 = NowNs();
+        t1 = SocCostNowNs();
         csel_s[r] = (double)(t1 - t0) / (double)BR_ITERS;
 
-        t0 = NowNs();
+        t0 = SocCostNowNs();
         const uint64_t h_br = BenchBranchRandom(BR_ITERS);
-        t1 = NowNs();
+        t1 = SocCostNowNs();
         br_s[r] = (double)(t1 - t0) / (double)BR_ITERS;
         if (h_cs != h_br) exact = false;
         /* 50% of random LFSR branches mispredict -> per-mispredict penalty = 2 * delta */
         const double delta = br_s[r] - csel_s[r];
         mispred_s[r] = delta > 0.0 ? delta * 2.0 : 0.0;
 
-        t0 = NowNs();
+        t0 = SocCostNowNs();
         const uint32_t h_na = BenchNeonAddLat(NEON_LOOPS);
-        t1 = NowNs();
+        t1 = SocCostNowNs();
         n_add_l[r] = (double)(t1 - t0) / (double)(NEON_LOOPS * 8u);
         if (h_na == 0u) exact = false;
 
-        t0 = NowNs();
+        t0 = SocCostNowNs();
         const uint32_t h_nat = BenchNeonAddTput(NEON_LOOPS);
-        t1 = NowNs();
+        t1 = SocCostNowNs();
         n_add_t[r] = (double)(t1 - t0) / (double)(NEON_LOOPS * 16u);
         if (h_nat == 0u) exact = false;
 
-        t0 = NowNs();
+        t0 = SocCostNowNs();
         (void)BenchNeonFmlaLat(NEON_LOOPS);
-        t1 = NowNs();
+        t1 = SocCostNowNs();
         n_fmla_l[r] = (double)(t1 - t0) / (double)(NEON_LOOPS * 8u);
 
-        t0 = NowNs();
+        t0 = SocCostNowNs();
         (void)BenchNeonFmlaTput(NEON_LOOPS);
-        t1 = NowNs();
+        t1 = SocCostNowNs();
         n_fmla_t[r] = (double)(t1 - t0) / (double)(NEON_LOOPS * 16u);
 
-        t0 = NowNs();
+        t0 = SocCostNowNs();
         (void)BenchNeonTblLat(NEON_LOOPS);
-        t1 = NowNs();
+        t1 = SocCostNowNs();
         n_tbl_l[r] = (double)(t1 - t0) / (double)(NEON_LOOPS * 8u);
 
-        t0 = NowNs();
+        t0 = SocCostNowNs();
         (void)BenchNeonLd1St1(l1_dst, l1_src, sizeof(l1_src), 512u);
-        t1 = NowNs();
+        t1 = SocCostNowNs();
         const double l1_dt_ns = (double)(t1 - t0);
         /* 16 KiB read + 16 KiB write = 32 KiB per rep */
         n_ldst_bw[r] = l1_dt_ns > 0.0 ? ((double)sizeof(l1_src) * 2.0 * 512.0) / (l1_dt_ns * 1e-3) : 0.0;
 
-        t0 = NowNs();
+        t0 = SocCostNowNs();
         const uint64_t cas_cnt = BenchCasSingle(CAS_ITERS);
-        t1 = NowNs();
+        t1 = SocCostNowNs();
         cas_s[r] = (double)(t1 - t0) / (double)CAS_ITERS;
         if (cas_cnt != CAS_ITERS) exact = false;
     }
 
-    const double m_alu_l = MedianN(alu_lat, SOC_RUNS);
-    const double m_alu_t = MedianN(alu_tput, SOC_RUNS);
-    const double m_bf_l = MedianN(bf_lat, SOC_RUNS);
-    const double m_mul_l = MedianN(mul_lat, SOC_RUNS);
-    const double m_udiv_l = MedianN(udiv_lat, SOC_RUNS);
-    const double m_sdiv_l = MedianN(sdiv_lat, SOC_RUNS);
-    const double m_csel = MedianN(csel_s, SOC_RUNS);
-    const double m_br = MedianN(br_s, SOC_RUNS);
-    const double m_mispred = MedianN(mispred_s, SOC_RUNS);
-    const double m_na_l = MedianN(n_add_l, SOC_RUNS);
-    const double m_na_t = MedianN(n_add_t, SOC_RUNS);
-    const double m_nf_l = MedianN(n_fmla_l, SOC_RUNS);
-    const double m_nf_t = MedianN(n_fmla_t, SOC_RUNS);
-    const double m_nt_l = MedianN(n_tbl_l, SOC_RUNS);
-    const double m_ldst = MedianN(n_ldst_bw, SOC_RUNS);
-    const double m_cas = MedianN(cas_s, SOC_RUNS);
+    const double m_alu_l = SocCostMedianN(alu_lat, SOC_RUNS);
+    const double m_alu_t = SocCostMedianN(alu_tput, SOC_RUNS);
+    const double m_bf_l = SocCostMedianN(bf_lat, SOC_RUNS);
+    const double m_mul_l = SocCostMedianN(mul_lat, SOC_RUNS);
+    const double m_udiv_l = SocCostMedianN(udiv_lat, SOC_RUNS);
+    const double m_sdiv_l = SocCostMedianN(sdiv_lat, SOC_RUNS);
+    const double m_csel = SocCostMedianN(csel_s, SOC_RUNS);
+    const double m_br = SocCostMedianN(br_s, SOC_RUNS);
+    const double m_mispred = SocCostMedianN(mispred_s, SOC_RUNS);
+    const double m_na_l = SocCostMedianN(n_add_l, SOC_RUNS);
+    const double m_na_t = SocCostMedianN(n_add_t, SOC_RUNS);
+    const double m_nf_l = SocCostMedianN(n_fmla_l, SOC_RUNS);
+    const double m_nf_t = SocCostMedianN(n_fmla_t, SOC_RUNS);
+    const double m_nt_l = SocCostMedianN(n_tbl_l, SOC_RUNS);
+    const double m_ldst = SocCostMedianN(n_ldst_bw, SOC_RUNS);
+    const double m_cas = SocCostMedianN(cas_s, SOC_RUNS);
 
     char mname[64];
     snprintf(mname, sizeof(mname), "cpu_%s_alu_lat", cname);
-    RecordMetric("cpu", mname, "ns", 0u, alu_lat, SOC_RUNS, m_alu_l, 0.0, false, 0u, exact, NULL);
+    SocCostRecordMetric("cpu", mname, "ns", 0u, alu_lat, SOC_RUNS, m_alu_l, 0.0, false, 0u, exact, NULL);
     snprintf(mname, sizeof(mname), "cpu_%s_alu_tput", cname);
-    RecordMetric("cpu", mname, "ns", 0u, alu_tput, SOC_RUNS, m_alu_t, 0.0, false, 0u, exact, NULL);
+    SocCostRecordMetric("cpu", mname, "ns", 0u, alu_tput, SOC_RUNS, m_alu_t, 0.0, false, 0u, exact, NULL);
     snprintf(mname, sizeof(mname), "cpu_%s_bitfield_lat", cname);
-    RecordMetric("cpu", mname, "ns", 0u, bf_lat, SOC_RUNS, m_bf_l, 0.0, false, 0u, exact, NULL);
+    SocCostRecordMetric("cpu", mname, "ns", 0u, bf_lat, SOC_RUNS, m_bf_l, 0.0, false, 0u, exact, NULL);
     snprintf(mname, sizeof(mname), "cpu_%s_mul_lat", cname);
-    RecordMetric("cpu", mname, "ns", 0u, mul_lat, SOC_RUNS, m_mul_l, 0.0, false, 0u, exact, NULL);
+    SocCostRecordMetric("cpu", mname, "ns", 0u, mul_lat, SOC_RUNS, m_mul_l, 0.0, false, 0u, exact, NULL);
     snprintf(mname, sizeof(mname), "cpu_%s_udiv_lat", cname);
-    RecordMetric("cpu", mname, "ns", 0u, udiv_lat, SOC_RUNS, m_udiv_l, 0.0, false, 0u, exact, NULL);
+    SocCostRecordMetric("cpu", mname, "ns", 0u, udiv_lat, SOC_RUNS, m_udiv_l, 0.0, false, 0u, exact, NULL);
     snprintf(mname, sizeof(mname), "cpu_%s_sdiv_lat", cname);
-    RecordMetric("cpu", mname, "ns", 0u, sdiv_lat, SOC_RUNS, m_sdiv_l, 0.0, false, 0u, exact, NULL);
+    SocCostRecordMetric("cpu", mname, "ns", 0u, sdiv_lat, SOC_RUNS, m_sdiv_l, 0.0, false, 0u, exact, NULL);
     snprintf(mname, sizeof(mname), "cpu_%s_csel_random", cname);
-    RecordMetric("cpu", mname, "ns", 0u, csel_s, SOC_RUNS, m_csel, 0.0, false, 0u, exact, NULL);
+    SocCostRecordMetric("cpu", mname, "ns", 0u, csel_s, SOC_RUNS, m_csel, 0.0, false, 0u, exact, NULL);
     snprintf(mname, sizeof(mname), "cpu_%s_branch_random", cname);
-    RecordMetric("cpu", mname, "ns", 0u, br_s, SOC_RUNS, m_br, 0.0, false, 0u, exact, NULL);
+    SocCostRecordMetric("cpu", mname, "ns", 0u, br_s, SOC_RUNS, m_br, 0.0, false, 0u, exact, NULL);
     snprintf(mname, sizeof(mname), "cpu_%s_branch_mispredict", cname);
-    RecordMetric("cpu", mname, "ns", 0u, mispred_s, SOC_RUNS, m_mispred, 0.0, false, 0u, exact, NULL);
+    SocCostRecordMetric("cpu", mname, "ns", 0u, mispred_s, SOC_RUNS, m_mispred, 0.0, false, 0u, exact, NULL);
     snprintf(mname, sizeof(mname), "cpu_%s_neon_add_lat", cname);
-    RecordMetric("cpu", mname, "ns", 16u, n_add_l, SOC_RUNS, m_na_l, 0.0, false, 0u, exact, NULL);
+    SocCostRecordMetric("cpu", mname, "ns", 16u, n_add_l, SOC_RUNS, m_na_l, 0.0, false, 0u, exact, NULL);
     snprintf(mname, sizeof(mname), "cpu_%s_neon_add_tput", cname);
-    RecordMetric("cpu", mname, "ns", 16u, n_add_t, SOC_RUNS, m_na_t, 0.0, false, 0u, exact, NULL);
+    SocCostRecordMetric("cpu", mname, "ns", 16u, n_add_t, SOC_RUNS, m_na_t, 0.0, false, 0u, exact, NULL);
     snprintf(mname, sizeof(mname), "cpu_%s_neon_fmla_lat", cname);
-    RecordMetric("cpu", mname, "ns", 16u, n_fmla_l, SOC_RUNS, m_nf_l, 0.0, false, 0u, exact, NULL);
+    SocCostRecordMetric("cpu", mname, "ns", 16u, n_fmla_l, SOC_RUNS, m_nf_l, 0.0, false, 0u, exact, NULL);
     snprintf(mname, sizeof(mname), "cpu_%s_neon_fmla_tput", cname);
-    RecordMetric("cpu", mname, "ns", 16u, n_fmla_t, SOC_RUNS, m_nf_t, 0.0, false, 0u, exact, NULL);
+    SocCostRecordMetric("cpu", mname, "ns", 16u, n_fmla_t, SOC_RUNS, m_nf_t, 0.0, false, 0u, exact, NULL);
     snprintf(mname, sizeof(mname), "cpu_%s_neon_tbl_lat", cname);
-    RecordMetric("cpu", mname, "ns", 16u, n_tbl_l, SOC_RUNS, m_nt_l, 0.0, false, 0u, exact, NULL);
+    SocCostRecordMetric("cpu", mname, "ns", 16u, n_tbl_l, SOC_RUNS, m_nt_l, 0.0, false, 0u, exact, NULL);
     snprintf(mname, sizeof(mname), "cpu_%s_neon_ld1_st1_l1", cname);
-    RecordMetric("cpu", mname, "mbps", 16384u, n_ldst_bw, SOC_RUNS, m_ldst, m_ldst, false, 0u, exact,
+    SocCostRecordMetric("cpu", mname, "mbps", 16384u, n_ldst_bw, SOC_RUNS, m_ldst, m_ldst, false, 0u, exact,
                  NULL);
     snprintf(mname, sizeof(mname), "cpu_%s_cas_uncontended", cname);
-    RecordMetric("cpu", mname, "ns", 8u, cas_s, SOC_RUNS, m_cas, 0.0, false, 0u, exact, NULL);
+    SocCostRecordMetric("cpu", mname, "ns", 8u, cas_s, SOC_RUNS, m_cas, 0.0, false, 0u, exact, NULL);
 
     /* Export calibrated xspe A64 props per cluster + primary `a64` model */
-    char model_sym[32];
-    snprintf(model_sym, sizeof(model_sym), "a64-%s", cname);
+    char model_sym[48];
+    ClusterModel(model_sym, sizeof(model_sym), cl);
     const uint64_t mhz = (uint64_t)((cl->max_khz + 500u) / 1000u);
-    AddProp(model_sym, ":cores", cl->core_count);
-    AddProp(model_sym, ":clock-mhz", mhz);
-    AddProp(model_sym, ":alu-lat-ps", RoundPosU64(m_alu_l * 1000.0));
-    AddProp(model_sym, ":alu-tput-ps", RoundPosU64(m_alu_t * 1000.0));
-    AddProp(model_sym, ":bitfield-lat-ps", RoundPosU64(m_bf_l * 1000.0));
-    AddProp(model_sym, ":mul-lat-ps", RoundPosU64(m_mul_l * 1000.0));
-    AddProp(model_sym, ":udiv-lat-ps", RoundPosU64(m_udiv_l * 1000.0));
-    AddProp(model_sym, ":sdiv-lat-ps", RoundPosU64(m_sdiv_l * 1000.0));
-    AddProp(model_sym, ":branch-mispredict-ps", RoundPosU64(m_mispred * 1000.0));
-    AddProp(model_sym, ":neon-add-lat-ps", RoundPosU64(m_na_l * 1000.0));
-    AddProp(model_sym, ":neon-fmla-lat-ps", RoundPosU64(m_nf_l * 1000.0));
-    AddProp(model_sym, ":neon-fmla-tput-ps", RoundPosU64(m_nf_t * 1000.0));
-    AddProp(model_sym, ":neon-tbl-lat-ps", RoundPosU64(m_nt_l * 1000.0));
-    AddProp(model_sym, ":neon-l1-bw-mbps", RoundPosU64(m_ldst));
-    AddProp(model_sym, ":cas-lat-ps", RoundPosU64(m_cas * 1000.0));
+    SocCostAddProp(model_sym, ":cores", cl->core_count);
+    SocCostAddProp(model_sym, ":clock-mhz", mhz);
+    SocCostAddProp(model_sym, ":alu-lat-ps", SocCostRoundPosU64(m_alu_l * 1000.0));
+    SocCostAddProp(model_sym, ":alu-tput-ps", SocCostRoundPosU64(m_alu_t * 1000.0));
+    SocCostAddProp(model_sym, ":bitfield-lat-ps", SocCostRoundPosU64(m_bf_l * 1000.0));
+    SocCostAddProp(model_sym, ":mul-lat-ps", SocCostRoundPosU64(m_mul_l * 1000.0));
+    SocCostAddProp(model_sym, ":udiv-lat-ps", SocCostRoundPosU64(m_udiv_l * 1000.0));
+    SocCostAddProp(model_sym, ":sdiv-lat-ps", SocCostRoundPosU64(m_sdiv_l * 1000.0));
+    SocCostAddProp(model_sym, ":branch-mispredict-ps", SocCostRoundPosU64(m_mispred * 1000.0));
+    SocCostAddProp(model_sym, ":neon-add-lat-ps", SocCostRoundPosU64(m_na_l * 1000.0));
+    SocCostAddProp(model_sym, ":neon-fmla-lat-ps", SocCostRoundPosU64(m_nf_l * 1000.0));
+    SocCostAddProp(model_sym, ":neon-fmla-tput-ps", SocCostRoundPosU64(m_nf_t * 1000.0));
+    SocCostAddProp(model_sym, ":neon-tbl-lat-ps", SocCostRoundPosU64(m_nt_l * 1000.0));
+    SocCostAddProp(model_sym, ":neon-l1-bw-mbps", SocCostRoundPosU64(m_ldst));
+    SocCostAddProp(model_sym, ":cas-lat-ps", SocCostRoundPosU64(m_cas * 1000.0));
 
     if (is_primary) {
-        AddProp("a64", ":cores", g_soc.online_cpus);
-        AddProp("a64", ":clock-mhz", mhz);
-        AddProp("a64", ":alu-lat-ps", RoundPosU64(m_alu_l * 1000.0));
-        AddProp("a64", ":alu-tput-ps", RoundPosU64(m_alu_t * 1000.0));
-        AddProp("a64", ":mul-lat-ps", RoundPosU64(m_mul_l * 1000.0));
-        AddProp("a64", ":udiv-lat-ps", RoundPosU64(m_udiv_l * 1000.0));
-        AddProp("a64", ":sdiv-lat-ps", RoundPosU64(m_sdiv_l * 1000.0));
-        AddProp("a64", ":branch-mispredict-ps", RoundPosU64(m_mispred * 1000.0));
-        AddProp("a64", ":neon-add-lat-ps", RoundPosU64(m_na_l * 1000.0));
-        AddProp("a64", ":neon-fmla-lat-ps", RoundPosU64(m_nf_l * 1000.0));
-        AddProp("a64", ":neon-tbl-lat-ps", RoundPosU64(m_nt_l * 1000.0));
-        AddProp("a64", ":cas-lat-ps", RoundPosU64(m_cas * 1000.0));
+        SocCostAddProp(g_soc.platform->cpu_model, ":cores", g_soc.online_cpus);
+        SocCostAddProp(g_soc.platform->cpu_model, ":clock-mhz", mhz);
+        SocCostAddProp(g_soc.platform->cpu_model, ":alu-lat-ps", SocCostRoundPosU64(m_alu_l * 1000.0));
+        SocCostAddProp(g_soc.platform->cpu_model, ":alu-tput-ps", SocCostRoundPosU64(m_alu_t * 1000.0));
+        SocCostAddProp(g_soc.platform->cpu_model, ":mul-lat-ps", SocCostRoundPosU64(m_mul_l * 1000.0));
+        SocCostAddProp(g_soc.platform->cpu_model, ":udiv-lat-ps", SocCostRoundPosU64(m_udiv_l * 1000.0));
+        SocCostAddProp(g_soc.platform->cpu_model, ":sdiv-lat-ps", SocCostRoundPosU64(m_sdiv_l * 1000.0));
+        SocCostAddProp(g_soc.platform->cpu_model, ":branch-mispredict-ps", SocCostRoundPosU64(m_mispred * 1000.0));
+        SocCostAddProp(g_soc.platform->cpu_model, ":neon-add-lat-ps", SocCostRoundPosU64(m_na_l * 1000.0));
+        SocCostAddProp(g_soc.platform->cpu_model, ":neon-fmla-lat-ps", SocCostRoundPosU64(m_nf_l * 1000.0));
+        SocCostAddProp(g_soc.platform->cpu_model, ":neon-tbl-lat-ps", SocCostRoundPosU64(m_nt_l * 1000.0));
+        SocCostAddProp(g_soc.platform->cpu_model, ":cas-lat-ps", SocCostRoundPosU64(m_cas * 1000.0));
     }
 
     char detail[256];
@@ -1410,7 +1486,7 @@ static void ProbeClusterCpu(uint32_t cluster_idx) {
              cname, active_cpu, m_alu_l, m_alu_t, m_mul_l, m_udiv_l, m_mispred, m_nf_l, m_nf_t, m_nt_l, m_ldst,
              m_cas, g_soc.has_lse ? "LSE" : "LL/SC");
     ReportCaseTimeFrom(SOC_SUITE, case_name, CHECK_EXACT, REPORT_FROM_SPEC, exact, detail,
-                       NsToUs(m_udiv_l * 1000.0));
+                       SocCostNsToUs(m_udiv_l * 1000.0));
 }
 
 static void ProbeClusterMemory(uint32_t cluster_idx) {
@@ -1469,11 +1545,11 @@ static void ProbeClusterMemory(uint32_t cluster_idx) {
         uint32_t h = 0u;
         if (BenchPointerChaseSeries(arena, CHASES[ci].bytes, CHASES[ci].steps, samples, &h)) {
             hash_acc ^= h;
-            chase_med[ci] = MedianN(samples, SOC_RUNS);
+            chase_med[ci] = SocCostMedianN(samples, SOC_RUNS);
         }
         char mname[64];
         snprintf(mname, sizeof(mname), "mem_%s_%s_lat", cname, CHASES[ci].tag);
-        RecordMetric("memory_bus", mname, "ns", (uint32_t)CHASES[ci].bytes, samples, SOC_RUNS,
+        SocCostRecordMetric("memory_bus", mname, "ns", (uint32_t)CHASES[ci].bytes, samples, SOC_RUNS,
                      chase_med[ci], 0.0, false, 0u, chase_med[ci] > 0.0, NULL);
     }
 
@@ -1486,63 +1562,63 @@ static void ProbeClusterMemory(uint32_t cluster_idx) {
     double rd_mbps[SOC_RUNS], wr_mbps[SOC_RUNS], cp_mbps[SOC_RUNS];
     uint64_t sum = 0u;
     for (uint32_t r = 0u; r < SOC_RUNS; ++r) {
-        uint64_t t0 = NowNs();
+        uint64_t t0 = SocCostNowNs();
         StreamWriteBuf(wbuf, stream_words, (uint64_t)r + 1u);
-        uint64_t t1 = NowNs();
+        uint64_t t1 = SocCostNowNs();
         wr_mbps[r] = t1 > t0 ? (double)stream_bytes / ((double)(t1 - t0) * 1e-3) : 0.0;
 
-        t0 = NowNs();
+        t0 = SocCostNowNs();
         sum ^= StreamReadBuf(wbuf, stream_words);
-        t1 = NowNs();
+        t1 = SocCostNowNs();
         rd_mbps[r] = t1 > t0 ? (double)stream_bytes / ((double)(t1 - t0) * 1e-3) : 0.0;
 
-        t0 = NowNs();
+        t0 = SocCostNowNs();
         memcpy(arena + copy_bytes, arena, copy_bytes);
         __asm__ volatile("" ::: "memory");
-        t1 = NowNs();
+        t1 = SocCostNowNs();
         /* 8 MiB read + 8 MiB write = 16 MiB total memory traffic */
         cp_mbps[r] = t1 > t0 ? (double)(copy_bytes * 2u) / ((double)(t1 - t0) * 1e-3) : 0.0;
     }
 
     munmap(arena, arena_bytes);
 
-    const double m_rd = MedianN(rd_mbps, SOC_RUNS);
-    const double m_wr = MedianN(wr_mbps, SOC_RUNS);
-    const double m_cp = MedianN(cp_mbps, SOC_RUNS);
+    const double m_rd = SocCostMedianN(rd_mbps, SOC_RUNS);
+    const double m_wr = SocCostMedianN(wr_mbps, SOC_RUNS);
+    const double m_cp = SocCostMedianN(cp_mbps, SOC_RUNS);
 
     char mname[64];
     snprintf(mname, sizeof(mname), "mem_%s_ram_read_16m", cname);
-    RecordMetric("memory_bus", mname, "mbps", (uint32_t)stream_bytes, rd_mbps, SOC_RUNS, m_rd, m_rd,
+    SocCostRecordMetric("memory_bus", mname, "mbps", (uint32_t)stream_bytes, rd_mbps, SOC_RUNS, m_rd, m_rd,
                  false, 0u, m_rd > 0.0, NULL);
     snprintf(mname, sizeof(mname), "mem_%s_ram_write_16m", cname);
-    RecordMetric("memory_bus", mname, "mbps", (uint32_t)stream_bytes, wr_mbps, SOC_RUNS, m_wr, m_wr,
+    SocCostRecordMetric("memory_bus", mname, "mbps", (uint32_t)stream_bytes, wr_mbps, SOC_RUNS, m_wr, m_wr,
                  false, 0u, m_wr > 0.0, NULL);
     snprintf(mname, sizeof(mname), "mem_%s_ram_copy_8m", cname);
-    RecordMetric("memory_bus", mname, "mbps", (uint32_t)(copy_bytes * 2u), cp_mbps, SOC_RUNS, m_cp,
+    SocCostRecordMetric("memory_bus", mname, "mbps", (uint32_t)(copy_bytes * 2u), cp_mbps, SOC_RUNS, m_cp,
                  m_cp, false, 0u, m_cp > 0.0, NULL);
 
     if (m_rd > g_soc.peak_ram_read_mbps) g_soc.peak_ram_read_mbps = m_rd;
     if (m_wr > g_soc.peak_ram_write_mbps) g_soc.peak_ram_write_mbps = m_wr;
     if (m_cp > g_soc.peak_ram_copy_mbps) g_soc.peak_ram_copy_mbps = m_cp;
 
-    char model_sym[32];
-    snprintf(model_sym, sizeof(model_sym), "a64-%s", cname);
-    AddProp(model_sym, ":l1-hit-ps", RoundPosU64(chase_med[0] * 1000.0));
-    AddProp(model_sym, ":l2-256k-ps", RoundPosU64(chase_med[1] * 1000.0));
-    AddProp(model_sym, ":l2-512k-ps", RoundPosU64(chase_med[2] * 1000.0));
-    AddProp(model_sym, ":llc-2m-ns", RoundPosU64(chase_med[3]));
-    AddProp(model_sym, ":ram-miss-ns", RoundPosU64(chase_med[4]));
-    AddProp(model_sym, ":ram-read-mbps", RoundPosU64(m_rd));
-    AddProp(model_sym, ":ram-write-mbps", RoundPosU64(m_wr));
-    AddProp(model_sym, ":ram-copy-mbps", RoundPosU64(m_cp));
+    char model_sym[48];
+    ClusterModel(model_sym, sizeof(model_sym), cl);
+    SocCostAddProp(model_sym, ":l1-hit-ps", SocCostRoundPosU64(chase_med[0] * 1000.0));
+    SocCostAddProp(model_sym, ":l2-256k-ps", SocCostRoundPosU64(chase_med[1] * 1000.0));
+    SocCostAddProp(model_sym, ":l2-512k-ps", SocCostRoundPosU64(chase_med[2] * 1000.0));
+    SocCostAddProp(model_sym, ":llc-2m-ns", SocCostRoundPosU64(chase_med[3]));
+    SocCostAddProp(model_sym, ":ram-miss-ns", SocCostRoundPosU64(chase_med[4]));
+    SocCostAddProp(model_sym, ":ram-read-mbps", SocCostRoundPosU64(m_rd));
+    SocCostAddProp(model_sym, ":ram-write-mbps", SocCostRoundPosU64(m_wr));
+    SocCostAddProp(model_sym, ":ram-copy-mbps", SocCostRoundPosU64(m_cp));
 
     if (is_primary) {
-        AddProp("a64", ":l1-hit-ps", RoundPosU64(chase_med[0] * 1000.0));
-        AddProp("a64", ":l2-hit-ps", RoundPosU64(chase_med[1] * 1000.0));
-        AddProp("a64", ":ram-miss-ns", RoundPosU64(chase_med[4]));
-        AddProp("a64", ":ram-read-mbps", RoundPosU64(m_rd));
-        AddProp("a64", ":ram-write-mbps", RoundPosU64(m_wr));
-        AddProp("a64", ":ram-copy-mbps", RoundPosU64(m_cp));
+        SocCostAddProp(g_soc.platform->cpu_model, ":l1-hit-ps", SocCostRoundPosU64(chase_med[0] * 1000.0));
+        SocCostAddProp(g_soc.platform->cpu_model, ":l2-hit-ps", SocCostRoundPosU64(chase_med[1] * 1000.0));
+        SocCostAddProp(g_soc.platform->cpu_model, ":ram-miss-ns", SocCostRoundPosU64(chase_med[4]));
+        SocCostAddProp(g_soc.platform->cpu_model, ":ram-read-mbps", SocCostRoundPosU64(m_rd));
+        SocCostAddProp(g_soc.platform->cpu_model, ":ram-write-mbps", SocCostRoundPosU64(m_wr));
+        SocCostAddProp(g_soc.platform->cpu_model, ":ram-copy-mbps", SocCostRoundPosU64(m_cp));
     }
 
     char detail[256];
@@ -1552,7 +1628,7 @@ static void ProbeClusterMemory(uint32_t cluster_idx) {
              cname, active_cpu, chase_med[0], chase_med[1], chase_med[2], chase_med[3], chase_med[4],
              m_rd, m_wr, m_cp, (unsigned)(hash_acc ^ (uint32_t)sum));
     ReportCaseTimeFrom(SOC_SUITE, case_name, CHECK_EXACT, REPORT_FROM_SPEC, m_rd > 0.0 && chase_med[0] > 0.0,
-                       detail, NsToUs(chase_med[4] * 1000.0));
+                       detail, SocCostNsToUs(chase_med[4] * 1000.0));
 }
 
 /* ---- Cross-core cacheline bounce ---- */
@@ -1602,9 +1678,9 @@ static bool MeasureCachelineBounce(uint32_t core_a, uint32_t core_b, double out_
         }
         (void)PinToCore(core_a);
         const int my_core = sched_getcpu();
-        const uint64_t ready_deadline = NowNs() + 500000000ULL;
+        const uint64_t ready_deadline = SocCostNowNs() + 500000000ULL;
         while (__atomic_load_n(&ctx.ready, __ATOMIC_ACQUIRE) == 0u) {
-            if (NowNs() > ready_deadline) {
+            if (SocCostNowNs() > ready_deadline) {
                 __atomic_store_n(&ctx.stop, 1u, __ATOMIC_RELEASE);
                 pthread_join(th, NULL);
                 return false;
@@ -1617,14 +1693,14 @@ static bool MeasureCachelineBounce(uint32_t core_a, uint32_t core_b, double out_
             pthread_join(th, NULL);
             return false;
         }
-        const uint64_t t0 = NowNs();
+        const uint64_t t0 = SocCostNowNs();
         const uint64_t sample_deadline = t0 + 200000000ULL; /* 200 ms safety budget per sample */
         uint32_t done = 0u;
         for (uint32_t i = 0u; i < ROUNDS; ++i) {
             const uint64_t send_val = (uint64_t)i * 2u + 1u;
             __atomic_store_n(&ctx.turn, send_val, __ATOMIC_RELEASE);
             while (__atomic_load_n(&ctx.turn, __ATOMIC_ACQUIRE) != send_val + 1u) {
-                if (NowNs() > sample_deadline) {
+                if (SocCostNowNs() > sample_deadline) {
                     __atomic_store_n(&ctx.stop, 1u, __ATOMIC_RELEASE);
                     goto sample_done;
                 }
@@ -1635,7 +1711,7 @@ static bool MeasureCachelineBounce(uint32_t core_a, uint32_t core_b, double out_
             ++done;
         }
     sample_done:;
-        const uint64_t t1 = NowNs();
+        const uint64_t t1 = SocCostNowNs();
         __atomic_store_n(&ctx.stop, 1u, __ATOMIC_RELEASE);
         pthread_join(th, NULL);
         if (done < 64u) {
@@ -1668,15 +1744,15 @@ static void ProbeCrossCoreBounce(void) {
         }
         double samples[SOC_RUNS];
         if (MeasureCachelineBounce(cl->cores[0], cl->cores[1], samples)) {
-            const double med = MedianN(samples, SOC_RUNS);
+            const double med = SocCostMedianN(samples, SOC_RUNS);
             char mname[64];
             snprintf(mname, sizeof(mname), "cpu_bounce_intra_%s", cl->name);
-            RecordMetric("cpu", mname, "ns", 64u, samples, SOC_RUNS, med, 0.0, false, 0u, true, NULL);
-            char msym[32];
-            snprintf(msym, sizeof(msym), "a64-%s", cl->name);
-            AddProp(msym, ":intra-cluster-bounce-ns", RoundPosU64(med));
+            SocCostRecordMetric("cpu", mname, "ns", 64u, samples, SOC_RUNS, med, 0.0, false, 0u, true, NULL);
+            char msym[48];
+            ClusterModel(msym, sizeof(msym), cl);
+            SocCostAddProp(msym, ":intra-cluster-bounce-ns", SocCostRoundPosU64(med));
             if (k + 1u == g_soc.cluster_count) {
-                AddProp("a64", ":cross-core-bounce-ns", RoundPosU64(med));
+                SocCostAddProp(g_soc.platform->cpu_model, ":cross-core-bounce-ns", SocCostRoundPosU64(med));
             }
             at += snprintf(detail + at, sizeof(detail) - (size_t)at, "%sintra_%s=%.1f ns",
                            at > 0 ? "; " : "", cl->name, med);
@@ -1689,10 +1765,10 @@ static void ProbeCrossCoreBounce(void) {
         const CpuCluster *hi = &g_soc.clusters[g_soc.cluster_count - 1u];
         double samples[SOC_RUNS];
         if (MeasureCachelineBounce(hi->cores[0], lo->cores[0], samples)) {
-            const double med = MedianN(samples, SOC_RUNS);
-            RecordMetric("cpu", "cpu_bounce_cross_cluster", "ns", 64u, samples, SOC_RUNS, med, 0.0,
+            const double med = SocCostMedianN(samples, SOC_RUNS);
+            SocCostRecordMetric("cpu", "cpu_bounce_cross_cluster", "ns", 64u, samples, SOC_RUNS, med, 0.0,
                          false, 0u, true, NULL);
-            AddProp("a64", ":cross-cluster-bounce-ns", RoundPosU64(med));
+            SocCostAddProp(g_soc.platform->cpu_model, ":cross-cluster-bounce-ns", SocCostRoundPosU64(med));
             at += snprintf(detail + at, sizeof(detail) - (size_t)at, "%scross_cluster(%s<->%s)=%.1f ns",
                            at > 0 ? "; " : "", hi->name, lo->name, med);
             any_ok = true;
@@ -1702,178 +1778,6 @@ static void ProbeCrossCoreBounce(void) {
     ClearCorePin();
     ReportCaseTimeFrom(SOC_SUITE, NAME, CHECK_EXACT, REPORT_FROM_SPEC, any_ok,
                        any_ok ? detail : "bounce measurement failed", 0u);
-}
-
-/* ---- Subsystem 2: GPU micro-probes (Adreno KGSL + universal Vulkan) ---- */
-
-/* Minimal KGSL UAPI subset for direct submit/wait timing inside soccost */
-#define SOC_KGSL_IOC_TYPE 0x09
-#define SOC_KGSL_CTX_FLAGS (0x1u | 0x2u | 0x10u)
-#define SOC_KGSL_SUBMIT_IB_LIST 0x4u
-#define SOC_KGSL_CMDLIST_IB 0x1u
-#define SOC_PM4_CP_NOP_0 0x70108000u
-
-struct soc_kgsl_drawctxt_create { unsigned int flags, drawctxt_id; };
-struct soc_kgsl_drawctxt_destroy { unsigned int drawctxt_id; };
-struct soc_kgsl_gpumem_alloc_id {
-    unsigned int id, flags;
-    size_t size, mmapsize;
-    unsigned long gpuaddr;
-    unsigned long pad[2];
-};
-struct soc_kgsl_gpumem_free_id { unsigned int id, pad; };
-struct soc_kgsl_cmd_obj {
-    uint64_t offset, gpuaddr, size;
-    unsigned int flags, id;
-};
-struct soc_kgsl_gpu_cmd {
-    uint64_t flags, cmdlist;
-    unsigned int cmdsize, numcmds;
-    uint64_t objlist;
-    unsigned int objsize, numobjs;
-    uint64_t synclist;
-    unsigned int syncsize, numsyncs;
-    unsigned int context_id, timestamp;
-};
-struct soc_kgsl_wait { unsigned int context_id, timestamp, timeout; };
-
-#define SOC_IOCTL_KGSL_WAIT _IOW(SOC_KGSL_IOC_TYPE, 0x07, struct soc_kgsl_wait)
-#define SOC_IOCTL_KGSL_CTX_CREATE _IOWR(SOC_KGSL_IOC_TYPE, 0x13, struct soc_kgsl_drawctxt_create)
-#define SOC_IOCTL_KGSL_CTX_DESTROY _IOW(SOC_KGSL_IOC_TYPE, 0x14, struct soc_kgsl_drawctxt_destroy)
-#define SOC_IOCTL_KGSL_ALLOC _IOWR(SOC_KGSL_IOC_TYPE, 0x34, struct soc_kgsl_gpumem_alloc_id)
-#define SOC_IOCTL_KGSL_FREE _IOWR(SOC_KGSL_IOC_TYPE, 0x35, struct soc_kgsl_gpumem_free_id)
-#define SOC_IOCTL_KGSL_GPU_CMD _IOWR(SOC_KGSL_IOC_TYPE, 0x4A, struct soc_kgsl_gpu_cmd)
-
-static void ProbeGpuKgslDirect(void) {
-    static const char *const NAME = "Adreno KGSL direct PM4 CP_NOP submit & wait latency";
-    if (!ReportStart(SOC_SUITE, NAME)) {
-        return;
-    }
-    const int kfd = open("/dev/kgsl-3d0", O_RDWR);
-    if (kfd < 0) {
-        char msg[96];
-        snprintf(msg, sizeof(msg), "/dev/kgsl-3d0 unavailable (errno=%d)", errno);
-        ReportSkip(SOC_SUITE, NAME, REPORT_REASON_UNAVAILABLE, msg);
-        return;
-    }
-
-    struct soc_kgsl_drawctxt_create dc;
-    memset(&dc, 0, sizeof(dc));
-    dc.flags = SOC_KGSL_CTX_FLAGS;
-    if (ioctl(kfd, SOC_IOCTL_KGSL_CTX_CREATE, &dc) != 0) {
-        const int e = errno;
-        close(kfd);
-        char msg[96];
-        snprintf(msg, sizeof(msg), "KGSL_DRAWCTXT_CREATE refused (errno=%d)", e);
-        ReportSkip(SOC_SUITE, NAME, REPORT_REASON_UNAVAILABLE, msg);
-        return;
-    }
-
-    struct soc_kgsl_gpumem_alloc_id al;
-    memset(&al, 0, sizeof(al));
-    al.size = 4096u;
-    if (ioctl(kfd, SOC_IOCTL_KGSL_ALLOC, &al) != 0 || al.mmapsize < 4096u) {
-        struct soc_kgsl_drawctxt_destroy dd = { dc.drawctxt_id };
-        (void)ioctl(kfd, SOC_IOCTL_KGSL_CTX_DESTROY, &dd);
-        close(kfd);
-        ReportSkip(SOC_SUITE, NAME, REPORT_REASON_UNAVAILABLE, "KGSL_GPUMEM_ALLOC_ID failed");
-        return;
-    }
-    uint32_t *map =
-        (uint32_t *)mmap(NULL, al.mmapsize, PROT_READ | PROT_WRITE, MAP_SHARED, kfd, (off_t)al.id << 12);
-    if (map == MAP_FAILED) {
-        struct soc_kgsl_gpumem_free_id fr = { al.id, 0u };
-        struct soc_kgsl_drawctxt_destroy dd = { dc.drawctxt_id };
-        (void)ioctl(kfd, SOC_IOCTL_KGSL_FREE, &fr);
-        (void)ioctl(kfd, SOC_IOCTL_KGSL_CTX_DESTROY, &dd);
-        close(kfd);
-        ReportSkip(SOC_SUITE, NAME, REPORT_REASON_UNAVAILABLE, "KGSL mmap failed");
-        return;
-    }
-    map[0] = SOC_PM4_CP_NOP_0;
-
-    enum { WARMUP = 4, N = 20 };
-    double sub_all[N], wt_all[N];
-    bool ok = true;
-    for (int i = -WARMUP; i < N; ++i) {
-        struct soc_kgsl_cmd_obj obj;
-        memset(&obj, 0, sizeof(obj));
-        obj.gpuaddr = (uint64_t)al.gpuaddr;
-        obj.size = 4u;
-        obj.flags = SOC_KGSL_CMDLIST_IB;
-        obj.id = al.id;
-
-        struct soc_kgsl_gpu_cmd cmd;
-        memset(&cmd, 0, sizeof(cmd));
-        cmd.flags = SOC_KGSL_SUBMIT_IB_LIST;
-        cmd.cmdlist = (uint64_t)(uintptr_t)&obj;
-        cmd.cmdsize = (unsigned int)sizeof(obj);
-        cmd.numcmds = 1u;
-        cmd.context_id = dc.drawctxt_id;
-
-        const uint64_t s0 = NowNs();
-        if (ioctl(kfd, SOC_IOCTL_KGSL_GPU_CMD, &cmd) != 0) {
-            ok = false;
-            break;
-        }
-        const uint64_t s1 = NowNs();
-
-        struct soc_kgsl_wait wt = { dc.drawctxt_id, cmd.timestamp, 2000u };
-        const uint64_t w0 = NowNs();
-        if (ioctl(kfd, SOC_IOCTL_KGSL_WAIT, &wt) != 0) {
-            ok = false;
-            break;
-        }
-        const uint64_t w1 = NowNs();
-
-        if (i >= 0) {
-            sub_all[i] = (double)(s1 - s0);
-            wt_all[i] = (double)(w1 - w0);
-        }
-    }
-
-    munmap(map, al.mmapsize);
-    struct soc_kgsl_gpumem_free_id fr = { al.id, 0u };
-    struct soc_kgsl_drawctxt_destroy dd = { dc.drawctxt_id };
-    (void)ioctl(kfd, SOC_IOCTL_KGSL_FREE, &fr);
-    (void)ioctl(kfd, SOC_IOCTL_KGSL_CTX_DESTROY, &dd);
-    close(kfd);
-
-    if (!ok) {
-        ReportCaseTimeFrom(SOC_SUITE, NAME, CHECK_EXACT, REPORT_FROM_SPEC, false,
-                           "KGSL submit/wait ioctl failed", 0u);
-        return;
-    }
-
-    g_soc.has_kgsl = true;
-    g_soc.profile.gpu_ok = true;
-    const double sub_med = MedianN(sub_all, N);
-    const double sub_max = MaxN(sub_all, N);
-    const double wt_med = MedianN(wt_all, N);
-    const double wt_max = MaxN(wt_all, N);
-    double sub5[SOC_RUNS], wt5[SOC_RUNS];
-    for (uint32_t i = 0u; i < SOC_RUNS; ++i) {
-        sub5[i] = sub_all[i * 4u];
-        wt5[i] = wt_all[i * 4u];
-    }
-
-    RecordMetric("gpu", "kgsl_gpu_command_submit", "ns", 4u, sub5, SOC_RUNS, sub_med, 0.0, false,
-                 0u, true, NULL);
-    RecordMetric("gpu", "kgsl_wait_timestamp", "ns", 0u, wt5, SOC_RUNS, wt_med, 0.0, false, 0u,
-                 true, NULL);
-    AddProp("adreno", ":kgsl-submit-ns", RoundPosU64(sub_med));
-    AddProp("adreno", ":kgsl-wait-ns", RoundPosU64(wt_med));
-    AddApiCall("adreno", "IOCTL_KGSL_GPU_COMMAND", "issue", RoundPosU64(sub_med), RoundPosU64(sub_max));
-    AddApiCall("adreno", "IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID", "sync", RoundPosU64(wt_med),
-               RoundPosU64(wt_max));
-    AddRate("(:submit :handle)", RoundPosU64(sub_med) * 1000000ULL);
-    AddRate("(:gpu :wait)", RoundPosU64(wt_med) * 1000000ULL);
-
-    char detail[192];
-    snprintf(detail, sizeof(detail), "KGSL submit=%.1f us (max %.1f us), wait=%.1f us (max %.1f us)",
-             sub_med / 1000.0, sub_max / 1000.0, wt_med / 1000.0, wt_max / 1000.0);
-    ReportCaseTimeFrom(SOC_SUITE, NAME, CHECK_EXACT, REPORT_FROM_SPEC, true, detail,
-                       NsToUs(sub_med + wt_med));
 }
 
 /* Validated SPIR-V 1.0 compute shader:
@@ -1968,6 +1872,12 @@ typedef struct {
     PFN_vkCmdBindPipeline cmd_bind_pipe;
     PFN_vkCmdBindDescriptorSets cmd_bind_ds;
     PFN_vkCmdDispatch cmd_dispatch;
+    PFN_vkCreateQueryPool create_qp;
+    PFN_vkDestroyQueryPool destroy_qp;
+    PFN_vkCmdResetQueryPool cmd_reset_qp;
+    PFN_vkCmdWriteTimestamp cmd_timestamp;
+    PFN_vkGetQueryPoolResults qp_results;
+    PFN_vkCmdPipelineBarrier cmd_barrier;
 
     VkInstance inst;
     VkPhysicalDevice phys;
@@ -1979,6 +1889,13 @@ typedef struct {
     VkCommandPool pool;
     VkCommandBuffer cmd;
     VkFence fence;
+    /* vkcost's GPU clock: 4 timestamps a command buffer, nanoseconds a tick, and which device
+     * of how many and why it was taken */
+    VkQueryPool stamps;
+    double tick_ns;
+    uint32_t device_index;
+    uint32_t device_count;
+    const char *device_why;
 } VkCostCtx;
 
 static uint32_t VkFindMemType(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bits,
@@ -2051,6 +1968,9 @@ static bool VkSubmitAndWait(const VkCostCtx *vk) {
 
 static void VkClose(VkCostCtx *vk) {
     if (vk->dev != VK_NULL_HANDLE) {
+        if (vk->stamps != VK_NULL_HANDLE && vk->destroy_qp != NULL) {
+            vk->destroy_qp(vk->dev, vk->stamps, NULL);
+        }
         if (vk->fence != VK_NULL_HANDLE && vk->destroy_fence != NULL) {
             vk->destroy_fence(vk->dev, vk->fence, NULL);
         }
@@ -2069,10 +1989,12 @@ static void VkClose(VkCostCtx *vk) {
 
 static bool VkOpen(VkCostCtx *vk, char *why, size_t why_size) {
     memset(vk, 0, sizeof(*vk));
-    /* Never dlclose libvulkan.so: ICD drivers may keep background compiler threads alive. */
-    vk->lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+    /* Never dlclose the loader: ICD drivers may keep background compiler threads alive. */
+    const char *const library = g_soc.platform->vulkan_library;
+    vk->lib = dlopen(library, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
     if (vk->lib == NULL) {
-        snprintf(why, why_size, "libvulkan.so unavailable");
+        const char *const said = dlerror();
+        snprintf(why, why_size, "%s unavailable: %s", library, said != NULL ? said : "dlopen failed");
         return false;
     }
     vk->gipa = (PFN_vkGetInstanceProcAddr)dlsym(vk->lib, "vkGetInstanceProcAddr");
@@ -2134,7 +2056,28 @@ static bool VkOpen(VkCostCtx *vk, char *why, size_t why_size) {
         VkClose(vk);
         return false;
     }
-    vk->phys = devs[0];
+    /* vkcost's choice: the first discrete GPU, else the first integrated one, else the first */
+    vk->device_count = ndev;
+    vk->device_index = 0u;
+    vk->device_why = "the first device";
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        const VkPhysicalDeviceType want = pass == 0u ? VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+                                                     : VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        bool found = false;
+        for (uint32_t i = 0u; i < ndev && !found; ++i) {
+            VkPhysicalDeviceProperties dp;
+            vk->phys_props(devs[i], &dp);
+            if (dp.deviceType == want) {
+                vk->device_index = i;
+                vk->device_why = pass == 0u ? "the first discrete GPU" : "the first integrated GPU";
+                found = true;
+            }
+        }
+        if (found) {
+            break;
+        }
+    }
+    vk->phys = devs[vk->device_index];
     vk->phys_props(vk->phys, &vk->props);
     vk->mem_props(vk->phys, &vk->mprops);
 
@@ -2229,6 +2172,12 @@ static bool VkOpen(VkCostCtx *vk, char *why, size_t why_size) {
     VK_DEV_SYM(cmd_bind_pipe, vkCmdBindPipeline);
     VK_DEV_SYM(cmd_bind_ds, vkCmdBindDescriptorSets);
     VK_DEV_SYM(cmd_dispatch, vkCmdDispatch);
+    VK_DEV_SYM(create_qp, vkCreateQueryPool);
+    VK_DEV_SYM(destroy_qp, vkDestroyQueryPool);
+    VK_DEV_SYM(cmd_reset_qp, vkCmdResetQueryPool);
+    VK_DEV_SYM(cmd_timestamp, vkCmdWriteTimestamp);
+    VK_DEV_SYM(qp_results, vkGetQueryPoolResults);
+    VK_DEV_SYM(cmd_barrier, vkCmdPipelineBarrier);
 #undef VK_DEV_SYM
 
     vk->get_queue(vk->dev, vk->qfam, 0u, &vk->queue);
@@ -2262,7 +2211,161 @@ static bool VkOpen(VkCostCtx *vk, char *why, size_t why_size) {
         VkClose(vk);
         return false;
     }
+    /* The GPU's clock for vkcost's way, when the queue has one: without it the GPU-timed cases
+     * are left out, and the Vulkan case says so */
+    vk->stamps = VK_NULL_HANDLE;
+    vk->tick_ns = 0.0;
+    if (qps[vk->qfam].timestampValidBits != 0u && vk->props.limits.timestampPeriod > 0.0f &&
+        vk->create_qp != NULL && vk->cmd_timestamp != NULL && vk->qp_results != NULL) {
+        VkQueryPoolCreateInfo qpci;
+        memset(&qpci, 0, sizeof(qpci));
+        qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qpci.queryCount = 4u;
+        if (vk->create_qp(vk->dev, &qpci, NULL, &vk->stamps) == VK_SUCCESS) {
+            vk->tick_ns = (double)vk->props.limits.timestampPeriod;
+        } else {
+            vk->stamps = VK_NULL_HANDLE;
+        }
+    }
     return true;
+}
+
+/* ---- vkcost's way: the GPU's own time of N commands ----
+ *
+ * As xspe's tools/vkcost measures a case: an empty timestamp pair, then N copies of the body
+ * between a second pair, all in one command buffer; the GPU's ns of one command is
+ * ((t3 - t2) - (t1 - t0)) * timestampPeriod / N. Each SOC_RUNS sample is one submit. */
+
+typedef void (*VkBody)(const VkCostCtx *vk, const void *arg);
+
+static bool VkTimedBody(const VkCostCtx *vk, VkBody body, const void *arg, uint32_t n,
+                        double *ns_per_command) {
+    VkCommandBufferBeginInfo cbi;
+    memset(&cbi, 0, sizeof(cbi));
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    (void)vk->reset_cmd(vk->cmd, 0u);
+    if (vk->begin_cmd(vk->cmd, &cbi) != VK_SUCCESS) {
+        return false;
+    }
+    vk->cmd_reset_qp(vk->cmd, vk->stamps, 0u, 4u);
+    vk->cmd_timestamp(vk->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk->stamps, 0u);
+    vk->cmd_timestamp(vk->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk->stamps, 1u);
+    vk->cmd_timestamp(vk->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk->stamps, 2u);
+    for (uint32_t i = 0u; i < n; ++i) {
+        body(vk, arg);
+    }
+    vk->cmd_timestamp(vk->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk->stamps, 3u);
+    if (vk->end_cmd(vk->cmd) != VK_SUCCESS || !VkSubmitAndWait(vk)) {
+        return false;
+    }
+    uint64_t t[4] = { 0u, 0u, 0u, 0u };
+    if (vk->qp_results(vk->dev, vk->stamps, 0u, 4u, sizeof(t), t, sizeof(uint64_t),
+                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) {
+        return false;
+    }
+    const double body_ticks = (double)(t[3] - t[2]) - (double)(t[1] - t[0]);
+    *ns_per_command = body_ticks * vk->tick_ns / (double)n;
+    return t[3] >= t[2] && t[1] >= t[0];
+}
+
+typedef struct {
+    VkBuffer src;
+    VkBuffer dst;
+    VkDeviceSize bytes;
+} VkCopyArg;
+
+static void VkBodyCopy(const VkCostCtx *vk, const void *arg) {
+    const VkCopyArg *c = (const VkCopyArg *)arg;
+    const VkBufferCopy region = { 0u, 0u, c->bytes };
+    vk->cmd_copy(vk->cmd, c->src, c->dst, 1u, &region);
+}
+
+static void VkBodyFill(const VkCostCtx *vk, const void *arg) {
+    const VkCopyArg *c = (const VkCopyArg *)arg;
+    vk->cmd_fill(vk->cmd, c->dst, 0u, c->bytes, 0x55aa33ccu);
+}
+
+typedef struct {
+    VkPipeline pipe;
+    VkPipelineLayout layout;
+    VkDescriptorSet set;
+} VkDispatchArg;
+
+static void VkBodyDispatch(const VkCostCtx *vk, const void *arg) {
+    const VkDispatchArg *d = (const VkDispatchArg *)arg;
+    vk->cmd_bind_pipe(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d->pipe);
+    vk->cmd_bind_ds(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d->layout, 0u, 1u, &d->set, 0u, NULL);
+    vk->cmd_dispatch(vk->cmd, 1u, 1u, 1u);
+}
+
+/* The standard error of the mean of @p n samples */
+static double StderrN(const double *vals, uint32_t n) {
+    if (n < 2u) {
+        return 0.0;
+    }
+    double mean = 0.0;
+    for (uint32_t i = 0u; i < n; ++i) {
+        mean += vals[i];
+    }
+    mean /= (double)n;
+    double var = 0.0;
+    for (uint32_t i = 0u; i < n; ++i) {
+        var += (vals[i] - mean) * (vals[i] - mean);
+    }
+    var /= (double)(n - 1u);
+    return sqrt(var / (double)n);
+}
+
+/* One fit of vkcost's fits.csv (fit.py's cost = A + B*C): the command, its group, the GPU's or
+ * the CPU's time, how many measured cases it has and its worst relative residual, and the terms
+ * (category, ns, standard error), A's category "a" */
+static void AddVkFit(const char *command, const char *group, bool gpu, uint32_t points,
+                     double resid, uint32_t term_count, const char *const categories[],
+                     const double values[], const double errors[]) {
+    CostProfile *const pr = &g_soc.profile;
+    if (pr->vkfit_count >= COST_VKFITS_MAX || term_count > COST_VKFIT_TERMS_MAX) {
+        return;
+    }
+    CostVkFit *const f = &pr->vkfits[pr->vkfit_count++];
+    memset(f, 0, sizeof(*f));
+    f->command = command;
+    f->group = group;
+    f->gpu = gpu;
+    f->points = points;
+    f->resid = resid;
+    f->term_count = term_count;
+    for (uint32_t i = 0u; i < term_count; ++i) {
+        f->terms[i].category = categories[i];
+        f->terms[i].value_ns = values[i];
+        f->terms[i].stderr_ns = errors[i];
+    }
+}
+
+/* A command timed at two sizes, fitted as fit.py fits it, A + B*bytes: each run's line through
+ * its two points, the median of the runs' A and B, and their standard errors */
+static void FitBytes(const char *command, const char *group, const double small[SOC_RUNS],
+                     const double large[SOC_RUNS], double small_bytes, double large_bytes) {
+    double a[SOC_RUNS], b[SOC_RUNS];
+    for (uint32_t r = 0u; r < SOC_RUNS; ++r) {
+        b[r] = (large[r] - small[r]) / (large_bytes - small_bytes);
+        a[r] = small[r] - b[r] * small_bytes;
+    }
+    const double ma = SocCostMedianN(a, SOC_RUNS);
+    const double mb = SocCostMedianN(b, SOC_RUNS);
+    const double ms = SocCostMedianN(small, SOC_RUNS);
+    const double ml = SocCostMedianN(large, SOC_RUNS);
+    double resid = 0.0;
+    if (ms > 0.0) {
+        resid = fabs(ma + mb * small_bytes - ms) / ms;
+    }
+    if (ml > 0.0 && fabs(ma + mb * large_bytes - ml) / ml > resid) {
+        resid = fabs(ma + mb * large_bytes - ml) / ml;
+    }
+    static const char *const CATEGORIES[2] = { "a", "bytes" };
+    const double values[2] = { ma, mb };
+    const double errors[2] = { StderrN(a, SOC_RUNS), StderrN(b, SOC_RUNS) };
+    AddVkFit(command, group, true, 2u, resid, 2u, CATEGORIES, values, errors);
 }
 
 static void ProbeGpuVulkan(void) {
@@ -2282,7 +2385,17 @@ static void ProbeGpuVulkan(void) {
     g_soc.has_vulkan = true;
     g_soc.profile.gpu_ok = true;
     snprintf(g_soc.gpu_name, sizeof(g_soc.gpu_name), "%s", vk.props.deviceName);
-    SanitizeToken(g_soc.gpu_name);
+    SocCostSanitizeToken(g_soc.gpu_name);
+    g_soc.gpu_vendor_id = vk.props.vendorID;
+    g_soc.gpu_device_id = vk.props.deviceID;
+    ReportNote("soccost.vulkan: device %u of %u, %s: %s (vendorID 0x%04x, deviceID 0x%04x, API "
+               "%u.%u.%u, driver 0x%x); GPU timestamps %s",
+               (unsigned)vk.device_index, (unsigned)vk.device_count, vk.device_why, g_soc.gpu_name,
+               (unsigned)vk.props.vendorID, (unsigned)vk.props.deviceID,
+               (unsigned)VK_VERSION_MAJOR(vk.props.apiVersion),
+               (unsigned)VK_VERSION_MINOR(vk.props.apiVersion),
+               (unsigned)VK_VERSION_PATCH(vk.props.apiVersion), (unsigned)vk.props.driverVersion,
+               vk.stamps != VK_NULL_HANDLE ? "on" : "off: the compute queue has none");
     const char *gpu_model = vk.props.vendorID == 0x5143u
                                 ? "adreno"
                                 : (vk.props.vendorID == 0x13b5u ? "mali" : "vk-gpu");
@@ -2298,35 +2411,49 @@ static void ProbeGpuVulkan(void) {
     double null_ns[SOC_RUNS];
     bool ok = true;
     for (int i = -2; i < (int)SOC_RUNS; ++i) {
-        const uint64_t t0 = NowNs();
+        const uint64_t t0 = SocCostNowNs();
         for (uint32_t k = 0u; k < 8u; ++k) {
             if (!VkSubmitAndWait(&vk)) {
                 ok = false;
                 break;
             }
         }
-        const uint64_t t1 = NowNs();
+        const uint64_t t1 = SocCostNowNs();
         if (!ok) break;
         if (i >= 0) {
             null_ns[i] = (double)(t1 - t0) / 8.0;
         }
     }
-    const double med_null = MedianN(null_ns, SOC_RUNS);
-    const double max_null = MaxN(null_ns, SOC_RUNS);
-    RecordMetric("gpu", "vk_null_submit_wait", "ns", 0u, null_ns, SOC_RUNS, med_null, 0.0, false,
+    const double med_null = SocCostMedianN(null_ns, SOC_RUNS);
+    const double max_null = SocCostMaxN(null_ns, SOC_RUNS);
+    SocCostRecordMetric("gpu", "vk_null_submit_wait", "ns", 0u, null_ns, SOC_RUNS, med_null, 0.0, false,
                  0u, ok, NULL);
-    AddProp(gpu_model, ":vk-submit-wait-ns", RoundPosU64(med_null));
-    AddApiCall("vulkan", "vkQueueSubmit+wait", "sync", RoundPosU64(med_null), RoundPosU64(max_null));
-    AddRate("(:gpu :submit)", RoundPosU64(med_null) * 1000000ULL);
+    SocCostAddProp(gpu_model, ":vk-submit-wait-ns", SocCostRoundPosU64(med_null));
+    SocCostAddApiCall("vulkan", "vkQueueSubmit+wait", "sync", SocCostRoundPosU64(med_null), SocCostRoundPosU64(max_null));
+    SocCostAddRate("(:gpu :submit)", SocCostRoundPosU64(med_null) * 1000000ULL);
+    if (ok) {
+        /* vkcost's "submit+wait round trip": an empty command buffer submitted and its fence
+         * waited for, the CPU's time */
+        static const char *const A_ONLY[1] = { "a" };
+        const double value[1] = { med_null };
+        const double error[1] = { StderrN(null_ns, SOC_RUNS) };
+        AddVkFit("vkWaitForFences", "submit+wait round trip", false, 1u, 0.0, 1u, A_ONLY, value,
+                 error);
+    }
 
     /* 2. Host<->Device upload, readback, GPU copy, GPU fill (64 KiB and 1 MiB) */
     const VkDeviceSize max_bytes = 1024u * 1024u;
     VkBuffer b_stage = VK_NULL_HANDLE, b_dev0 = VK_NULL_HANDLE, b_dev1 = VK_NULL_HANDLE;
     VkDeviceMemory m_stage = VK_NULL_HANDLE, m_dev0 = VK_NULL_HANDLE, m_dev1 = VK_NULL_HANDLE;
     const bool bufs_ok =
+        /* The staging buffer the CPU reads back from cached where the device has such memory, as
+         * a readback wants it: write-combined memory read by the CPU measures the CPU's uncached
+         * reads, not the transfer */
         VkMakeBuffer(&vk, max_bytes,
                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0u,
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                      &b_stage, &m_stage) &&
         VkMakeBuffer(&vk, max_bytes,
                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
@@ -2371,10 +2498,10 @@ static void ProbeGpuVulkan(void) {
                         vk.cmd_copy(vk.cmd, b_stage, b_dev0, 1u, &reg);
                         (void)vk.end_cmd(vk.cmd);
 
-                        const uint64_t u0 = NowNs();
+                        const uint64_t u0 = SocCostNowNs();
                         memcpy(mapped, host_src, (size_t)sz);
                         const bool uok = VkSubmitAndWait(&vk);
-                        const uint64_t u1 = NowNs();
+                        const uint64_t u1 = SocCostNowNs();
                         up_s[r] = (uok && u1 > u0) ? (double)sz / ((double)(u1 - u0) * 1e-3) : 0.0;
 
                         /* Readback: clear staging, vkCmdCopyBuffer(dev0 -> stage) + wait + hash */
@@ -2384,23 +2511,23 @@ static void ProbeGpuVulkan(void) {
                         vk.cmd_copy(vk.cmd, b_dev0, b_stage, 1u, &reg);
                         (void)vk.end_cmd(vk.cmd);
 
-                        const uint64_t r0 = NowNs();
+                        const uint64_t r0 = SocCostNowNs();
                         const bool rok = VkSubmitAndWait(&vk);
                         const uint32_t got_hash = Fnv1aBytes(mapped, (size_t)sz);
-                        const uint64_t r1 = NowNs();
+                        const uint64_t r1 = SocCostNowNs();
                         if (!rok || got_hash != expect_hash) {
                             transfer_parity = false;
                         }
                         rb_s[r] = (rok && r1 > r0) ? (double)sz / ((double)(r1 - r0) * 1e-3) : 0.0;
                     }
-                    const double med_up = MedianN(up_s, SOC_RUNS);
-                    const double med_rb = MedianN(rb_s, SOC_RUNS);
+                    const double med_up = SocCostMedianN(up_s, SOC_RUNS);
+                    const double med_rb = SocCostMedianN(rb_s, SOC_RUNS);
                     char mn[64];
                     snprintf(mn, sizeof(mn), "vk_upload_%s", SIZES[si].tag);
-                    RecordMetric("gpu", mn, "mbps", (uint32_t)sz, up_s, SOC_RUNS, med_up, med_up,
+                    SocCostRecordMetric("gpu", mn, "mbps", (uint32_t)sz, up_s, SOC_RUNS, med_up, med_up,
                                  true, expect_hash, med_up > 0.0, NULL);
                     snprintf(mn, sizeof(mn), "vk_readback_%s", SIZES[si].tag);
-                    RecordMetric("gpu", mn, "mbps", (uint32_t)sz, rb_s, SOC_RUNS, med_rb, med_rb,
+                    SocCostRecordMetric("gpu", mn, "mbps", (uint32_t)sz, rb_s, SOC_RUNS, med_rb, med_rb,
                                  true, expect_hash, transfer_parity && med_rb > 0.0, NULL);
                     if (si == 0) {
                         up_64k_mbps = med_up;
@@ -2423,15 +2550,15 @@ static void ProbeGpuVulkan(void) {
                 (void)vk.end_cmd(vk.cmd);
                 (void)VkSubmitAndWait(&vk); /* warmup */
                 for (uint32_t r = 0u; r < SOC_RUNS; ++r) {
-                    const uint64_t t0 = NowNs();
+                    const uint64_t t0 = SocCostNowNs();
                     const bool cok = VkSubmitAndWait(&vk);
-                    const uint64_t t1 = NowNs();
+                    const uint64_t t1 = SocCostNowNs();
                     cp_s[r] = (cok && t1 > t0)
                                   ? ((double)max_bytes * (double)GPU_BATCH) / ((double)(t1 - t0) * 1e-3)
                                   : 0.0;
                 }
-                copy_1m_mbps = MedianN(cp_s, SOC_RUNS);
-                RecordMetric("gpu", "vk_gpu_copy_1m", "mbps", (uint32_t)max_bytes, cp_s, SOC_RUNS,
+                copy_1m_mbps = SocCostMedianN(cp_s, SOC_RUNS);
+                SocCostRecordMetric("gpu", "vk_gpu_copy_1m", "mbps", (uint32_t)max_bytes, cp_s, SOC_RUNS,
                              copy_1m_mbps, copy_1m_mbps, false, 0u, copy_1m_mbps > 0.0, NULL);
 
                 /* GPU-local 1 MiB fill (batched 8x per submit) */
@@ -2443,16 +2570,53 @@ static void ProbeGpuVulkan(void) {
                 (void)vk.end_cmd(vk.cmd);
                 (void)VkSubmitAndWait(&vk); /* warmup */
                 for (uint32_t r = 0u; r < SOC_RUNS; ++r) {
-                    const uint64_t t0 = NowNs();
+                    const uint64_t t0 = SocCostNowNs();
                     const bool fok = VkSubmitAndWait(&vk);
-                    const uint64_t t1 = NowNs();
+                    const uint64_t t1 = SocCostNowNs();
                     fl_s[r] = (fok && t1 > t0)
                                   ? ((double)max_bytes * (double)GPU_BATCH) / ((double)(t1 - t0) * 1e-3)
                                   : 0.0;
                 }
-                fill_1m_mbps = MedianN(fl_s, SOC_RUNS);
-                RecordMetric("gpu", "vk_gpu_fill_1m", "mbps", (uint32_t)max_bytes, fl_s, SOC_RUNS,
+                fill_1m_mbps = SocCostMedianN(fl_s, SOC_RUNS);
+                SocCostRecordMetric("gpu", "vk_gpu_fill_1m", "mbps", (uint32_t)max_bytes, fl_s, SOC_RUNS,
                              fill_1m_mbps, fill_1m_mbps, false, 0u, fill_1m_mbps > 0.0, NULL);
+
+                /* The GPU's own time of a copy and a fill, device-local to device-local, at
+                 * 64 KiB and 1 MiB, vkcost's way: fitted as A + B*bytes */
+                if (vk.stamps != VK_NULL_HANDLE) {
+                    static const struct {
+                        const char *metric;
+                        const char *command;
+                        const char *group;
+                        VkBody body;
+                    } TIMED[2] = {
+                        { "vk_ts_copy", "vkCmdCopyBuffer", "src device-local", VkBodyCopy },
+                        { "vk_ts_fill", "vkCmdFillBuffer", "device-local", VkBodyFill },
+                    };
+                    for (uint32_t c = 0u; c < 2u; ++c) {
+                        double per[2][SOC_RUNS];
+                        bool timed = true;
+                        for (uint32_t si = 0u; si < 2u && timed; ++si) {
+                            const VkCopyArg arg = { b_dev0, b_dev1, si == 0u ? 65536u : max_bytes };
+                            double warm = 0.0;
+                            (void)VkTimedBody(&vk, TIMED[c].body, &arg, GPU_BATCH, &warm);
+                            for (uint32_t r = 0u; r < SOC_RUNS && timed; ++r) {
+                                timed = VkTimedBody(&vk, TIMED[c].body, &arg, GPU_BATCH,
+                                                    &per[si][r]);
+                            }
+                            char mn[64];
+                            snprintf(mn, sizeof(mn), "%s_%s", TIMED[c].metric,
+                                     si == 0u ? "64k" : "1m");
+                            SocCostRecordMetric("gpu", mn, "ns", (uint32_t)arg.bytes, per[si],
+                                                SOC_RUNS, SocCostMedianN(per[si], SOC_RUNS), 0.0,
+                                                false, 0u, timed, NULL);
+                        }
+                        if (timed) {
+                            FitBytes(TIMED[c].command, TIMED[c].group, per[0], per[1], 65536.0,
+                                     (double)max_bytes);
+                        }
+                    }
+                }
 
                 free(host_src);
             }
@@ -2559,12 +2723,12 @@ static void ProbeGpuVulkan(void) {
                         cs_ok = true;
                         uint32_t dispatches = 0u;
                         for (int r = -1; r < (int)SOC_RUNS; ++r) {
-                            const uint64_t t0 = NowNs();
+                            const uint64_t t0 = SocCostNowNs();
                             if (!VkSubmitAndWait(&vk)) {
                                 cs_ok = false;
                                 break;
                             }
-                            const uint64_t t1 = NowNs();
+                            const uint64_t t1 = SocCostNowNs();
                             ++dispatches;
                             if (r >= 0) {
                                 cs_ns[r] = (double)(t1 - t0);
@@ -2576,6 +2740,28 @@ static void ProbeGpuVulkan(void) {
                                     cs_ok = false;
                                     break;
                                 }
+                            }
+                        }
+                        /* After the check, which these change: the GPU's own time of one
+                         * group of 64 of the same program, vkcost's way */
+                        if (cs_ok && vk.stamps != VK_NULL_HANDLE) {
+                            const VkDispatchArg arg = { pipe, pl, ds };
+                            double ts_cs[SOC_RUNS];
+                            bool timed = true;
+                            double warm = 0.0;
+                            (void)VkTimedBody(&vk, VkBodyDispatch, &arg, 8u, &warm);
+                            for (uint32_t r = 0u; r < SOC_RUNS && timed; ++r) {
+                                timed = VkTimedBody(&vk, VkBodyDispatch, &arg, 8u, &ts_cs[r]);
+                            }
+                            SocCostRecordMetric("gpu", "vk_ts_dispatch_1", "ns", 256u, ts_cs, SOC_RUNS,
+                                                SocCostMedianN(ts_cs, SOC_RUNS), 0.0, false, 0u,
+                                                timed, NULL);
+                            if (timed) {
+                                static const char *const A_ONLY[1] = { "a" };
+                                const double value[1] = { SocCostMedianN(ts_cs, SOC_RUNS) };
+                                const double error[1] = { StderrN(ts_cs, SOC_RUNS) };
+                                AddVkFit("vkCmdDispatch", "1 group, data[i] += 1 [amberlith]", true,
+                                         1u, 0.0, 1u, A_ONLY, value, error);
                             }
                         }
                         vk.unmap_mem(vk.dev, m_cs);
@@ -2593,29 +2779,29 @@ static void ProbeGpuVulkan(void) {
     }
 
     if (cs_ok) {
-        med_cs = MedianN(cs_ns, SOC_RUNS);
-        max_cs = MaxN(cs_ns, SOC_RUNS);
-        RecordMetric("gpu", "vk_compute_dispatch_rt", "ns", 256u, cs_ns, SOC_RUNS, med_cs, 0.0,
+        med_cs = SocCostMedianN(cs_ns, SOC_RUNS);
+        max_cs = SocCostMaxN(cs_ns, SOC_RUNS);
+        SocCostRecordMetric("gpu", "vk_compute_dispatch_rt", "ns", 256u, cs_ns, SOC_RUNS, med_cs, 0.0,
                      false, 0u, true, NULL);
-        AddProp(gpu_model, ":vk-compute-dispatch-ns", RoundPosU64(med_cs));
-        AddApiCall("vulkan", "vkCmdDispatch+wait", "work", RoundPosU64(med_cs), RoundPosU64(max_cs));
-        AddRate("(:gpu :compute-dispatch)", RoundPosU64(med_cs) * 1000000ULL);
+        SocCostAddProp(gpu_model, ":vk-compute-dispatch-ns", SocCostRoundPosU64(med_cs));
+        SocCostAddApiCall("vulkan", "vkCmdDispatch+wait", "work", SocCostRoundPosU64(med_cs), SocCostRoundPosU64(max_cs));
+        SocCostAddRate("(:gpu :compute-dispatch)", SocCostRoundPosU64(med_cs) * 1000000ULL);
     }
 
     if (b_dev1 != VK_NULL_HANDLE) { vk.free_mem(vk.dev, m_dev1, NULL); vk.destroy_buf(vk.dev, b_dev1, NULL); }
     if (b_dev0 != VK_NULL_HANDLE) { vk.free_mem(vk.dev, m_dev0, NULL); vk.destroy_buf(vk.dev, b_dev0, NULL); }
     if (b_stage != VK_NULL_HANDLE) { vk.free_mem(vk.dev, m_stage, NULL); vk.destroy_buf(vk.dev, b_stage, NULL); }
 
-    AddProp(gpu_model, ":vk-upload-64k-mbps", RoundPosU64(up_64k_mbps));
-    AddProp(gpu_model, ":vk-upload-1m-mbps", RoundPosU64(up_1m_mbps));
-    AddProp(gpu_model, ":vk-readback-64k-mbps", RoundPosU64(rb_64k_mbps));
-    AddProp(gpu_model, ":vk-readback-1m-mbps", RoundPosU64(rb_1m_mbps));
-    AddProp(gpu_model, ":vk-copy-1m-mbps", RoundPosU64(copy_1m_mbps));
-    AddProp(gpu_model, ":vk-fill-1m-mbps", RoundPosU64(fill_1m_mbps));
-    AddRate("(:cpu :upload :gpu)", CostMbpsToFsPerByte(up_1m_mbps));
-    AddRate("(:gpu :readback :cpu)", CostMbpsToFsPerByte(rb_1m_mbps));
-    AddRate("(:gpu :copy :vram)", CostMbpsToFsPerByte(copy_1m_mbps));
-    AddRate("(:gpu :fill :vram)", CostMbpsToFsPerByte(fill_1m_mbps));
+    SocCostAddProp(gpu_model, ":vk-upload-64k-mbps", SocCostRoundPosU64(up_64k_mbps));
+    SocCostAddProp(gpu_model, ":vk-upload-1m-mbps", SocCostRoundPosU64(up_1m_mbps));
+    SocCostAddProp(gpu_model, ":vk-readback-64k-mbps", SocCostRoundPosU64(rb_64k_mbps));
+    SocCostAddProp(gpu_model, ":vk-readback-1m-mbps", SocCostRoundPosU64(rb_1m_mbps));
+    SocCostAddProp(gpu_model, ":vk-copy-1m-mbps", SocCostRoundPosU64(copy_1m_mbps));
+    SocCostAddProp(gpu_model, ":vk-fill-1m-mbps", SocCostRoundPosU64(fill_1m_mbps));
+    SocCostAddRate("(:cpu :upload :gpu)", CostMbpsToFsPerByte(up_1m_mbps));
+    SocCostAddRate("(:gpu :readback :cpu)", CostMbpsToFsPerByte(rb_1m_mbps));
+    SocCostAddRate("(:gpu :copy :vram)", CostMbpsToFsPerByte(copy_1m_mbps));
+    SocCostAddRate("(:gpu :fill :vram)", CostMbpsToFsPerByte(fill_1m_mbps));
 
     VkClose(&vk);
 
@@ -2625,525 +2811,10 @@ static void ProbeGpuVulkan(void) {
              g_soc.gpu_name, med_null / 1000.0, med_cs / 1000.0, cs_ok ? "ok" : "skip", up_1m_mbps,
              rb_1m_mbps, copy_1m_mbps, fill_1m_mbps);
     ReportCaseTimeFrom(SOC_SUITE, NAME, CHECK_EXACT, REPORT_FROM_SPEC, ok && transfer_parity, detail,
-                       NsToUs(med_null));
+                       SocCostNsToUs(med_null));
 }
 
-/* ---- Subsystem 3: NPU / DSP (Hexagon FastRPC + Android NNAPI) ---- */
-
-struct soc_fastrpc_cap {
-    uint32_t domain;
-    uint32_t attribute_id;
-    uint32_t capability;
-};
-#define SOC_FASTRPC_IOCTL_GET_DSP_INFO _IOWR('R', 13, struct soc_fastrpc_cap)
-#define SOC_ADSPRPC_IOCTL_GETINFO _IOWR('R', 8, uint32_t)
-
-static void ProbeDspFastrpc(void) {
-    static const char *const NAME = "Hexagon DSP/NPU FastRPC device & library discovery";
-    if (!ReportStart(SOC_SUITE, NAME)) {
-        return;
-    }
-
-    static const char *const NODES[] = {
-        "/dev/fastrpc-cdsp",
-        "/dev/fastrpc-adsp",
-        "/dev/adsprpc-smd",
-    };
-    const char *found_node = NULL;
-    int open_fd = -1;
-    const char *open_mode = "none";
-    int last_err = 0;
-
-    for (size_t i = 0u; i < sizeof(NODES) / sizeof(NODES[0]); ++i) {
-        /* Call open() directly: SELinux may deny stat() (getattr) while permitting open(). */
-        int fd = open(NODES[i], O_RDWR);
-        if (fd >= 0) {
-            found_node = NODES[i];
-            open_fd = fd;
-            open_mode = "rw";
-            break;
-        }
-        if (errno != ENOENT) {
-            if (found_node == NULL) {
-                found_node = NODES[i];
-            }
-            last_err = errno;
-        }
-        fd = open(NODES[i], O_RDONLY);
-        if (fd >= 0) {
-            found_node = NODES[i];
-            open_fd = fd;
-            open_mode = "ro";
-            break;
-        }
-        if (errno != ENOENT) {
-            if (found_node == NULL) {
-                found_node = NODES[i];
-            }
-            last_err = errno;
-        }
-    }
-
-    /* Try dynamic dlopen of Qualcomm FastRPC userspace libraries (never hard-linked!) */
-    static const char *const LIBS[] = {
-        "libcdsprpc.so",
-        "/vendor/lib64/libcdsprpc.so",
-        "libadsprpc.so",
-        "/vendor/lib64/libadsprpc.so",
-    };
-    const char *loaded_lib = "none";
-    bool has_open64 = false;
-    bool has_rpcmem = false;
-    for (size_t i = 0u; i < sizeof(LIBS) / sizeof(LIBS[0]); ++i) {
-        /* Keep RTLD_NODELETE: vendor RPC/NNAPI/AAudio libraries may retain background threads. */
-        void *h = dlopen(LIBS[i], RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-        if (h != NULL) {
-            loaded_lib = LIBS[i];
-            has_open64 = dlsym(h, "remote_handle64_open") != NULL ||
-                         dlsym(h, "remote_handle_open") != NULL;
-            has_rpcmem = dlsym(h, "rpcmem_alloc") != NULL;
-            break;
-        }
-    }
-
-    double info_samples[SOC_RUNS];
-    memset(info_samples, 0, sizeof(info_samples));
-    bool ioctl_ok = false;
-    uint32_t dsp_cap = 0u;
-    int ioctl_err = 0;
-
-    if (open_fd >= 0) {
-        /* Try mainline FASTRPC_IOCTL_GET_DSP_INFO first, then downstream ADSPRPC_IOCTL_GETINFO */
-        struct soc_fastrpc_cap cap;
-        memset(&cap, 0, sizeof(cap));
-        cap.domain = 3u; /* CDSP domain */
-        cap.attribute_id = 0u;
-        if (ioctl(open_fd, SOC_FASTRPC_IOCTL_GET_DSP_INFO, &cap) == 0) {
-            ioctl_ok = true;
-            dsp_cap = cap.capability;
-            for (uint32_t r = 0u; r < SOC_RUNS; ++r) {
-                const uint64_t t0 = NowNs();
-                (void)ioctl(open_fd, SOC_FASTRPC_IOCTL_GET_DSP_INFO, &cap);
-                const uint64_t t1 = NowNs();
-                info_samples[r] = (double)(t1 - t0);
-            }
-        } else {
-            ioctl_err = errno;
-            uint32_t info_arg = 0u;
-            if (ioctl(open_fd, SOC_ADSPRPC_IOCTL_GETINFO, &info_arg) == 0) {
-                ioctl_ok = true;
-                dsp_cap = info_arg;
-                for (uint32_t r = 0u; r < SOC_RUNS; ++r) {
-                    const uint64_t t0 = NowNs();
-                    (void)ioctl(open_fd, SOC_ADSPRPC_IOCTL_GETINFO, &info_arg);
-                    const uint64_t t1 = NowNs();
-                    info_samples[r] = (double)(t1 - t0);
-                }
-            } else {
-                ioctl_err = errno;
-            }
-        }
-        close(open_fd);
-    }
-
-    ReportNote("soccost.fastrpc: node=%s; open=%s; open_errno=%d; lib=%s; remote_handle=%d; "
-               "rpcmem=%d; ioctl_ok=%d; ioctl_errno=%d; cap=0x%x",
-               found_node != NULL ? found_node : "absent", open_mode, last_err, loaded_lib,
-               has_open64 ? 1 : 0, has_rpcmem ? 1 : 0, ioctl_ok ? 1 : 0, ioctl_err,
-               (unsigned)dsp_cap);
-
-    if (ioctl_ok) {
-        g_soc.has_fastrpc = true;
-        const double med = MedianN(info_samples, SOC_RUNS);
-        const double p99 = MaxN(info_samples, SOC_RUNS);
-        RecordMetric("npu_dsp", "fastrpc_get_dsp_info", "ns", 0u, info_samples, SOC_RUNS, med, 0.0,
-                     false, 0u, true, "apicall:fastrpc:FASTRPC_IOCTL_GET_DSP_INFO:cpu");
-        AddApiCall("fastrpc", "FASTRPC_IOCTL_GET_DSP_INFO", "sync", RoundPosU64(med),
-                   RoundPosU64(p99));
-        AddProp("hexagon-cdsp", ":fastrpc-info-ns", RoundPosU64(med));
-        char detail[192];
-        snprintf(detail, sizeof(detail), "%s (%s) ioctl=%.1f us, lib=%s, cap=0x%x", found_node,
-                 open_mode, med / 1000.0, loaded_lib, (unsigned)dsp_cap);
-        ReportCaseTimeFrom(SOC_SUITE, NAME, CHECK_EXACT, REPORT_FROM_SPEC, true, detail, NsToUs(med));
-        return;
-    }
-
-    char skip_msg[192];
-    if (found_node == NULL) {
-        snprintf(skip_msg, sizeof(skip_msg), "no /dev/fastrpc-* or /dev/adsprpc-smd node (lib=%s)",
-                 loaded_lib);
-    } else {
-        snprintf(skip_msg, sizeof(skip_msg),
-                 "%s open=%s (errno=%d), ioctl restricted (errno=%d), lib=%s", found_node,
-                 open_mode, last_err, ioctl_err, loaded_lib);
-    }
-    ReportSkip(SOC_SUITE, NAME, REPORT_REASON_UNAVAILABLE, skip_msg);
-}
-
-/* Dynamic NNAPI C ABI definitions (no build-time link to libneuralnetworks.so) */
-typedef struct ANeuralNetworksDevice ANeuralNetworksDevice;
-typedef struct ANeuralNetworksModel ANeuralNetworksModel;
-typedef struct ANeuralNetworksCompilation ANeuralNetworksCompilation;
-typedef struct ANeuralNetworksExecution ANeuralNetworksExecution;
-
-typedef struct {
-    int32_t type;
-    uint32_t dimensionCount;
-    const uint32_t *dimensions;
-    float scale;
-    int32_t zeroPoint;
-} SocNnOperandType;
-
-enum {
-    SOC_NN_NO_ERROR = 0,
-    SOC_NN_INT32 = 1,
-    SOC_NN_TENSOR_FLOAT32 = 3,
-    SOC_NN_OP_ADD = 0,
-    SOC_NN_OP_FULLY_CONNECTED = 9,
-    SOC_NN_FUSED_NONE = 0,
-    SOC_NN_DEV_OTHER = 1,
-    SOC_NN_DEV_CPU = 2,
-    SOC_NN_DEV_GPU = 3,
-    SOC_NN_DEV_ACCEL = 4,
-};
-
-typedef struct {
-    void *lib;
-    int (*get_dev_count)(uint32_t *);
-    int (*get_dev)(uint32_t, ANeuralNetworksDevice **);
-    int (*dev_name)(const ANeuralNetworksDevice *, const char **);
-    int (*dev_type)(const ANeuralNetworksDevice *, int32_t *);
-    int (*dev_feat)(const ANeuralNetworksDevice *, int64_t *);
-    int (*model_create)(ANeuralNetworksModel **);
-    void (*model_free)(ANeuralNetworksModel *);
-    int (*model_add_opnd)(ANeuralNetworksModel *, const SocNnOperandType *);
-    int (*model_set_val)(ANeuralNetworksModel *, int32_t, const void *, size_t);
-    int (*model_add_op)(ANeuralNetworksModel *, int32_t, uint32_t, const uint32_t *, uint32_t,
-                        const uint32_t *);
-    int (*model_io)(ANeuralNetworksModel *, uint32_t, const uint32_t *, uint32_t, const uint32_t *);
-    int (*model_finish)(ANeuralNetworksModel *);
-    int (*comp_create_for)(ANeuralNetworksModel *, const ANeuralNetworksDevice *const *, uint32_t,
-                           ANeuralNetworksCompilation **);
-    int (*comp_finish)(ANeuralNetworksCompilation *);
-    void (*comp_free)(ANeuralNetworksCompilation *);
-    int (*exec_create)(ANeuralNetworksCompilation *, ANeuralNetworksExecution **);
-    int (*exec_set_in)(ANeuralNetworksExecution *, int32_t, const SocNnOperandType *, const void *,
-                       size_t);
-    int (*exec_set_out)(ANeuralNetworksExecution *, int32_t, const SocNnOperandType *, void *,
-                        size_t);
-    int (*exec_compute)(ANeuralNetworksExecution *);
-    void (*exec_free)(ANeuralNetworksExecution *);
-} NnApi;
-
-static const char *NnDevTypeWord(int32_t t) {
-    switch (t) {
-    case SOC_NN_DEV_CPU: return "cpu";
-    case SOC_NN_DEV_GPU: return "gpu";
-    case SOC_NN_DEV_ACCEL: return "accelerator";
-    default: return "other";
-    }
-}
-
-static bool BenchNnapiAdd(const NnApi *nn, const ANeuralNetworksDevice *dev,
-                          double out_samples[SOC_RUNS], int *out_rc) {
-    enum { N = 16384u };
-    float *a = (float *)malloc(N * sizeof(float));
-    float *b = (float *)malloc(N * sizeof(float));
-    float *c = (float *)malloc(N * sizeof(float));
-    if (a == NULL || b == NULL || c == NULL) {
-        free(a); free(b); free(c);
-        *out_rc = -1;
-        return false;
-    }
-    for (uint32_t i = 0u; i < N; ++i) {
-        a[i] = (float)(i & 255u) * 0.25f;
-        b[i] = 1.5f;
-        c[i] = 0.0f;
-    }
-
-    ANeuralNetworksModel *model = NULL;
-    ANeuralNetworksCompilation *comp = NULL;
-    bool ok = false;
-    int rc = nn->model_create(&model);
-    if (rc == SOC_NN_NO_ERROR) {
-        const uint32_t dims[1] = { N };
-        const SocNnOperandType t_vec = { SOC_NN_TENSOR_FLOAT32, 1u, dims, 0.0f, 0 };
-        const SocNnOperandType t_i32 = { SOC_NN_INT32, 0u, NULL, 0.0f, 0 };
-        const int32_t act = SOC_NN_FUSED_NONE;
-        const uint32_t in_ops[3] = { 0u, 1u, 2u };
-        const uint32_t out_ops[1] = { 3u };
-        const uint32_t m_in[2] = { 0u, 1u };
-        const uint32_t m_out[1] = { 3u };
-
-        if ((rc = nn->model_add_opnd(model, &t_vec)) == 0 &&
-            (rc = nn->model_add_opnd(model, &t_vec)) == 0 &&
-            (rc = nn->model_add_opnd(model, &t_i32)) == 0 &&
-            (rc = nn->model_add_opnd(model, &t_vec)) == 0 &&
-            (rc = nn->model_set_val(model, 2, &act, sizeof(act))) == 0 &&
-            (rc = nn->model_add_op(model, SOC_NN_OP_ADD, 3u, in_ops, 1u, out_ops)) == 0 &&
-            (rc = nn->model_io(model, 2u, m_in, 1u, m_out)) == 0 &&
-            (rc = nn->model_finish(model)) == 0 &&
-            (rc = nn->comp_create_for(model, &dev, 1u, &comp)) == 0 &&
-            (rc = nn->comp_finish(comp)) == 0) {
-            ok = true;
-            for (int r = -1; r < (int)SOC_RUNS; ++r) {
-                ANeuralNetworksExecution *ex = NULL;
-                if ((rc = nn->exec_create(comp, &ex)) != 0) {
-                    ok = false;
-                    break;
-                }
-                const uint64_t t0 = NowNs();
-                rc = nn->exec_set_in(ex, 0, NULL, a, N * sizeof(float));
-                if (rc == 0) rc = nn->exec_set_in(ex, 1, NULL, b, N * sizeof(float));
-                if (rc == 0) rc = nn->exec_set_out(ex, 0, NULL, c, N * sizeof(float));
-                if (rc == 0) rc = nn->exec_compute(ex);
-                const uint64_t t1 = NowNs();
-                nn->exec_free(ex);
-                if (rc != 0) {
-                    ok = false;
-                    break;
-                }
-                if (r >= 0) {
-                    out_samples[r] = (double)(t1 - t0);
-                }
-            }
-            if (ok) {
-                for (uint32_t i = 0u; i < N; i += 257u) {
-                    const float expect = a[i] + b[i];
-                    if (fabsf(c[i] - expect) > 1e-3f) {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if (comp != NULL) nn->comp_free(comp);
-    if (model != NULL) nn->model_free(model);
-    free(a); free(b); free(c);
-    *out_rc = rc;
-    return ok;
-}
-
-static bool BenchNnapiGemm(const NnApi *nn, const ANeuralNetworksDevice *dev,
-                           double out_samples[SOC_RUNS], int *out_rc) {
-    /* 64x64 float32 fully-connected GEMM (batch=64, in=64, out=64 -> 524,288 FLOPs) */
-    enum { M = 64u, K = 64u, N = 64u };
-    float *in_x = (float *)malloc(M * K * sizeof(float));
-    float *w = (float *)malloc(N * K * sizeof(float));
-    float *bias = (float *)malloc(N * sizeof(float));
-    float *out_y = (float *)malloc(M * N * sizeof(float));
-    if (in_x == NULL || w == NULL || bias == NULL || out_y == NULL) {
-        free(in_x); free(w); free(bias); free(out_y);
-        *out_rc = -1;
-        return false;
-    }
-    for (uint32_t i = 0u; i < M * K; ++i) in_x[i] = 0.5f;
-    for (uint32_t i = 0u; i < N * K; ++i) w[i] = 0.25f;
-    for (uint32_t i = 0u; i < N; ++i) bias[i] = 1.0f;
-    memset(out_y, 0, M * N * sizeof(float));
-
-    ANeuralNetworksModel *model = NULL;
-    ANeuralNetworksCompilation *comp = NULL;
-    bool ok = false;
-    int rc = nn->model_create(&model);
-    if (rc == SOC_NN_NO_ERROR) {
-        const uint32_t d_in[2] = { M, K };
-        const uint32_t d_w[2] = { N, K };
-        const uint32_t d_b[1] = { N };
-        const uint32_t d_out[2] = { M, N };
-        const SocNnOperandType t_in = { SOC_NN_TENSOR_FLOAT32, 2u, d_in, 0.0f, 0 };
-        const SocNnOperandType t_w = { SOC_NN_TENSOR_FLOAT32, 2u, d_w, 0.0f, 0 };
-        const SocNnOperandType t_b = { SOC_NN_TENSOR_FLOAT32, 1u, d_b, 0.0f, 0 };
-        const SocNnOperandType t_i32 = { SOC_NN_INT32, 0u, NULL, 0.0f, 0 };
-        const SocNnOperandType t_out = { SOC_NN_TENSOR_FLOAT32, 2u, d_out, 0.0f, 0 };
-        const int32_t act = SOC_NN_FUSED_NONE;
-        const uint32_t in_ops[4] = { 0u, 1u, 2u, 3u };
-        const uint32_t out_ops[1] = { 4u };
-        const uint32_t m_in[1] = { 0u };
-        const uint32_t m_out[1] = { 4u };
-
-        if ((rc = nn->model_add_opnd(model, &t_in)) == 0 &&
-            (rc = nn->model_add_opnd(model, &t_w)) == 0 &&
-            (rc = nn->model_add_opnd(model, &t_b)) == 0 &&
-            (rc = nn->model_add_opnd(model, &t_i32)) == 0 &&
-            (rc = nn->model_add_opnd(model, &t_out)) == 0 &&
-            (rc = nn->model_set_val(model, 1, w, N * K * sizeof(float))) == 0 &&
-            (rc = nn->model_set_val(model, 2, bias, N * sizeof(float))) == 0 &&
-            (rc = nn->model_set_val(model, 3, &act, sizeof(act))) == 0 &&
-            (rc = nn->model_add_op(model, SOC_NN_OP_FULLY_CONNECTED, 4u, in_ops, 1u, out_ops)) == 0 &&
-            (rc = nn->model_io(model, 1u, m_in, 1u, m_out)) == 0 &&
-            (rc = nn->model_finish(model)) == 0 &&
-            (rc = nn->comp_create_for(model, &dev, 1u, &comp)) == 0 &&
-            (rc = nn->comp_finish(comp)) == 0) {
-            ok = true;
-            for (int r = -1; r < (int)SOC_RUNS; ++r) {
-                ANeuralNetworksExecution *ex = NULL;
-                if ((rc = nn->exec_create(comp, &ex)) != 0) {
-                    ok = false;
-                    break;
-                }
-                const uint64_t t0 = NowNs();
-                rc = nn->exec_set_in(ex, 0, NULL, in_x, M * K * sizeof(float));
-                if (rc == 0) rc = nn->exec_set_out(ex, 0, NULL, out_y, M * N * sizeof(float));
-                if (rc == 0) rc = nn->exec_compute(ex);
-                const uint64_t t1 = NowNs();
-                nn->exec_free(ex);
-                if (rc != 0) {
-                    ok = false;
-                    break;
-                }
-                if (r >= 0) {
-                    out_samples[r] = (double)(t1 - t0);
-                }
-            }
-            /* Expected value: 64 * (0.5 * 0.25) + 1.0 = 9.0 */
-            if (ok && fabsf(out_y[0] - 9.0f) > 0.1f) {
-                ok = false;
-            }
-        }
-    }
-    if (comp != NULL) nn->comp_free(comp);
-    if (model != NULL) nn->model_free(model);
-    free(in_x); free(w); free(bias); free(out_y);
-    *out_rc = rc;
-    return ok;
-}
-
-static void ProbeNpuNnapi(void) {
-    static const char *const NAME = "NNAPI accelerator discovery & vector/GEMM dispatch latency";
-    if (!ReportStart(SOC_SUITE, NAME)) {
-        return;
-    }
-
-    NnApi nn;
-    memset(&nn, 0, sizeof(nn));
-    /* Never dlclose libneuralnetworks.so: its internal CPU/binder thread pool outlives execution. */
-    nn.lib = dlopen("libneuralnetworks.so", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-    if (nn.lib == NULL) {
-        ReportSkip(SOC_SUITE, NAME, REPORT_REASON_UNAVAILABLE, "libneuralnetworks.so unavailable");
-        return;
-    }
-
-#define NN_SYM(field, sym) *(void **)(&nn.field) = dlsym(nn.lib, #sym)
-    NN_SYM(get_dev_count, ANeuralNetworks_getDeviceCount);
-    NN_SYM(get_dev, ANeuralNetworks_getDevice);
-    NN_SYM(dev_name, ANeuralNetworksDevice_getName);
-    NN_SYM(dev_type, ANeuralNetworksDevice_getType);
-    NN_SYM(dev_feat, ANeuralNetworksDevice_getFeatureLevel);
-    NN_SYM(model_create, ANeuralNetworksModel_create);
-    NN_SYM(model_free, ANeuralNetworksModel_free);
-    NN_SYM(model_add_opnd, ANeuralNetworksModel_addOperand);
-    NN_SYM(model_set_val, ANeuralNetworksModel_setOperandValue);
-    NN_SYM(model_add_op, ANeuralNetworksModel_addOperation);
-    NN_SYM(model_io, ANeuralNetworksModel_identifyInputsAndOutputs);
-    NN_SYM(model_finish, ANeuralNetworksModel_finish);
-    NN_SYM(comp_create_for, ANeuralNetworksCompilation_createForDevices);
-    NN_SYM(comp_finish, ANeuralNetworksCompilation_finish);
-    NN_SYM(comp_free, ANeuralNetworksCompilation_free);
-    NN_SYM(exec_create, ANeuralNetworksExecution_create);
-    NN_SYM(exec_set_in, ANeuralNetworksExecution_setInput);
-    NN_SYM(exec_set_out, ANeuralNetworksExecution_setOutput);
-    NN_SYM(exec_compute, ANeuralNetworksExecution_compute);
-    NN_SYM(exec_free, ANeuralNetworksExecution_free);
-#undef NN_SYM
-
-    if (nn.get_dev_count == NULL || nn.get_dev == NULL || nn.dev_name == NULL ||
-        nn.dev_type == NULL || nn.comp_create_for == NULL) {
-        ReportSkip(SOC_SUITE, NAME, REPORT_REASON_UNAVAILABLE, "NNAPI 1.2+ symbols unavailable");
-        return;
-    }
-
-    uint32_t dev_count = 0u;
-    if (nn.get_dev_count(&dev_count) != SOC_NN_NO_ERROR || dev_count == 0u) {
-        ReportSkip(SOC_SUITE, NAME, REPORT_REASON_UNAVAILABLE, "no NNAPI devices reported");
-        return;
-    }
-
-    g_soc.has_nnapi = true;
-    uint32_t accel_count = 0u;
-    uint32_t gpu_count = 0u;
-    char dev_summary[512];
-    int at = 0;
-    bool any_bench = false;
-
-    for (uint32_t i = 0u; i < dev_count && i < 16u; ++i) {
-        ANeuralNetworksDevice *dev = NULL;
-        if (nn.get_dev(i, &dev) != 0 || dev == NULL) {
-            continue;
-        }
-        const char *dname = "unknown";
-        int32_t dtype = SOC_NN_DEV_OTHER;
-        int64_t feat = 0;
-        (void)nn.dev_name(dev, &dname);
-        (void)nn.dev_type(dev, &dtype);
-        if (nn.dev_feat != NULL) {
-            (void)nn.dev_feat(dev, &feat);
-        }
-        if (dtype == SOC_NN_DEV_ACCEL) ++accel_count;
-        if (dtype == SOC_NN_DEV_GPU) ++gpu_count;
-
-        char clean_name[64];
-        snprintf(clean_name, sizeof(clean_name), "%s", dname != NULL ? dname : "unknown");
-        SanitizeToken(clean_name);
-        at += snprintf(dev_summary + at, sizeof(dev_summary) - (size_t)at, "%s%s(%s,fl=%" PRId64 ")",
-                       at > 0 ? ", " : "", clean_name, NnDevTypeWord(dtype), feat);
-
-        /* Benchmark every non-CPU accelerator (DSP/HTP/NPU and GPU), plus CPU reference if alone */
-        if (dtype == SOC_NN_DEV_CPU && dev_count > 1u) {
-            continue;
-        }
-        char tag[24];
-        CostExportSlug(tag, sizeof(tag),
-                       dtype == SOC_NN_DEV_ACCEL ? "accel" : (dtype == SOC_NN_DEV_GPU ? "gpu" : "cpu"));
-
-        double add_s[SOC_RUNS], gemm_s[SOC_RUNS];
-        int add_rc = 0, gemm_rc = 0;
-        if (BenchNnapiAdd(&nn, dev, add_s, &add_rc)) {
-            const double med = MedianN(add_s, SOC_RUNS);
-            const double p99 = MaxN(add_s, SOC_RUNS);
-            char mname[64];
-            snprintf(mname, sizeof(mname), "nnapi_%s_%u_add_64k", tag, (unsigned)i);
-            RecordMetric("npu_dsp", mname, "ns", 65536u, add_s, SOC_RUNS, med,
-                         med > 0.0 ? 65536.0 / (med * 1e-3) : 0.0, false, 0u, true, NULL);
-            if (dtype == SOC_NN_DEV_ACCEL) {
-                AddProp("hexagon-cdsp", ":nnapi-add-ns", RoundPosU64(med));
-                AddApiCall("nnapi", "ANeuralNetworksExecution_compute_add", "work", RoundPosU64(med),
-                           RoundPosU64(p99));
-            }
-            any_bench = true;
-        }
-        if (BenchNnapiGemm(&nn, dev, gemm_s, &gemm_rc)) {
-            const double med = MedianN(gemm_s, SOC_RUNS);
-            const double p99 = MaxN(gemm_s, SOC_RUNS);
-            char mname[64];
-            snprintf(mname, sizeof(mname), "nnapi_%s_%u_gemm_64x64", tag, (unsigned)i);
-            RecordMetric("npu_dsp", mname, "ns", 16384u, gemm_s, SOC_RUNS, med, 0.0, false, 0u,
-                         true, NULL);
-            if (dtype == SOC_NN_DEV_ACCEL) {
-                AddProp("hexagon-cdsp", ":nnapi-gemm-ns", RoundPosU64(med));
-                AddApiCall("nnapi", "ANeuralNetworksExecution_compute_gemm", "work", RoundPosU64(med),
-                           RoundPosU64(p99));
-            }
-            any_bench = true;
-        }
-    }
-
-    ReportNote("soccost.nnapi: count=%u; accelerators=%u; gpus=%u; devices=[%s]",
-               (unsigned)dev_count, (unsigned)accel_count, (unsigned)gpu_count, dev_summary);
-    AddProp("hexagon-cdsp", ":nnapi-device-count", dev_count);
-    if (accel_count > 0u) {
-        AddProp("hexagon-cdsp", ":nnapi-accel-count", accel_count);
-    }
-
-    char detail[256];
-    snprintf(detail, sizeof(detail), "devices=%u (accel=%u, gpu=%u): %s", (unsigned)dev_count,
-             (unsigned)accel_count, (unsigned)gpu_count, dev_summary);
-    ReportCaseTimeFrom(SOC_SUITE, NAME, CHECK_EXACT, REPORT_FROM_SPEC, any_bench || dev_count > 0u,
-                       detail, 0u);
-}
-
-/* ---- Subsystem 4: Storage, OS/IPC, Display & Audio ---- */
+/* ---- Subsystem 4: Storage and OS/IPC (display and audio are a platform's own) ---- */
 
 static void ProbeStorage(void) {
     static const char *const NAME = "app-private storage seq write+fsync, seq read & 4 KiB rand read";
@@ -3151,7 +2822,9 @@ static void ProbeStorage(void) {
         return;
     }
 
-    const char *base_dir = getenv("TMPDIR");
+    /* The platform's place: the run's folder, the disk a desktop's data home is on, or TMPDIR,
+     * an app's cache folder on Android */
+    const char *base_dir = g_soc.platform->storage_in_run_dir ? NULL : getenv("TMPDIR");
     if (base_dir == NULL || base_dir[0] == '\0') {
         base_dir = g_soc.run_dir[0] != '\0' ? g_soc.run_dir : "/data/local/tmp";
     }
@@ -3178,7 +2851,7 @@ static void ProbeStorage(void) {
             ok = false;
             break;
         }
-        const uint64_t w0 = NowNs();
+        const uint64_t w0 = SocCostNowNs();
         size_t off = 0u;
         while (off < file_bytes) {
             const ssize_t n = write(fd, buf + off, file_bytes - off);
@@ -3191,7 +2864,7 @@ static void ProbeStorage(void) {
         if (ok && fsync(fd) != 0) {
             ok = false;
         }
-        const uint64_t w1 = NowNs();
+        const uint64_t w1 = SocCostNowNs();
         wr_mbps[r] = (ok && w1 > w0) ? (double)file_bytes / ((double)(w1 - w0) * 1e-3) : 0.0;
 
         /* Sequential 1 MiB read */
@@ -3201,7 +2874,7 @@ static void ProbeStorage(void) {
             ok = false;
             break;
         }
-        const uint64_t r0 = NowNs();
+        const uint64_t r0 = SocCostNowNs();
         off = 0u;
         while (off < file_bytes) {
             const ssize_t n = pread(fd, rbuf + off, file_bytes - off, (off_t)off);
@@ -3211,7 +2884,7 @@ static void ProbeStorage(void) {
             }
             off += (size_t)n;
         }
-        const uint64_t r1 = NowNs();
+        const uint64_t r1 = SocCostNowNs();
         if (ok && Fnv1aBytes(rbuf, file_bytes) != expect_hash) {
             ok = false;
         }
@@ -3222,7 +2895,7 @@ static void ProbeStorage(void) {
         uint8_t page[4096];
         uint64_t rng = 0x123456789abcdef0ULL + (uint64_t)r;
         const uint32_t pages = (uint32_t)(file_bytes / 4096u);
-        const uint64_t q0 = NowNs();
+        const uint64_t q0 = SocCostNowNs();
         for (uint32_t k = 0u; k < 256u; ++k) {
             rng ^= rng >> 12;
             rng ^= rng << 25;
@@ -3233,7 +2906,7 @@ static void ProbeStorage(void) {
                 break;
             }
         }
-        const uint64_t q1 = NowNs();
+        const uint64_t q1 = SocCostNowNs();
         rand_ns[r] = (ok && q1 > q0) ? (double)(q1 - q0) / 256.0 : 0.0;
 
         close(fd);
@@ -3241,28 +2914,28 @@ static void ProbeStorage(void) {
     (void)unlink(path);
     free(buf);
 
-    const double med_wr = MedianN(wr_mbps, SOC_RUNS);
-    const double med_rd = MedianN(rd_mbps, SOC_RUNS);
-    const double med_rand = MedianN(rand_ns, SOC_RUNS);
-    const double max_rand = MaxN(rand_ns, SOC_RUNS);
+    const double med_wr = SocCostMedianN(wr_mbps, SOC_RUNS);
+    const double med_rd = SocCostMedianN(rd_mbps, SOC_RUNS);
+    const double med_rand = SocCostMedianN(rand_ns, SOC_RUNS);
+    const double max_rand = SocCostMaxN(rand_ns, SOC_RUNS);
 
-    RecordMetric("storage_io", "storage_seq_write_1m_fsync", "mbps", (uint32_t)file_bytes, wr_mbps,
+    SocCostRecordMetric("storage_io", "storage_seq_write_1m_fsync", "mbps", (uint32_t)file_bytes, wr_mbps,
                  SOC_RUNS, med_wr, med_wr, false, 0u, ok, NULL);
-    RecordMetric("storage_io", "storage_seq_read_1m", "mbps", (uint32_t)file_bytes, rd_mbps,
+    SocCostRecordMetric("storage_io", "storage_seq_read_1m", "mbps", (uint32_t)file_bytes, rd_mbps,
                  SOC_RUNS, med_rd, med_rd, true, expect_hash, ok, NULL);
-    RecordMetric("storage_io", "storage_rand_read_4k", "ns", 4096u, rand_ns, SOC_RUNS, med_rand,
+    SocCostRecordMetric("storage_io", "storage_rand_read_4k", "ns", 4096u, rand_ns, SOC_RUNS, med_rand,
                  0.0, false, 0u, ok, NULL);
 
     if (ok) {
-        AddRate("(:storage :seq-write)", CostMbpsToFsPerByte(med_wr));
-        AddRate("(:storage :seq-read)", CostMbpsToFsPerByte(med_rd));
-        AddApiCall("storage", "rand_read_4k", "sync", RoundPosU64(med_rand), RoundPosU64(max_rand));
+        SocCostAddRate("(:storage :seq-write)", CostMbpsToFsPerByte(med_wr));
+        SocCostAddRate("(:storage :seq-read)", CostMbpsToFsPerByte(med_rd));
+        SocCostAddApiCall("storage", "rand_read_4k", "sync", SocCostRoundPosU64(med_rand), SocCostRoundPosU64(max_rand));
     }
 
     char detail[192];
     snprintf(detail, sizeof(detail), "seq_write+fsync=%.1f MB/s, seq_read=%.1f MB/s, rand4k=%.1f us",
              med_wr, med_rd, med_rand / 1000.0);
-    ReportCaseTimeFrom(SOC_SUITE, NAME, CHECK_EXACT, REPORT_FROM_SPEC, ok, detail, NsToUs(med_rand));
+    ReportCaseTimeFrom(SOC_SUITE, NAME, CHECK_EXACT, REPORT_FROM_SPEC, ok, detail, SocCostNsToUs(med_rand));
 }
 
 typedef struct {
@@ -3343,7 +3016,7 @@ static void ProbeOsIpc(void) {
         fctx.rounds = ROUNDS;
         pthread_t th;
         if (pthread_create(&th, NULL, FutexWorker, &fctx) == 0) {
-            const uint64_t t0 = NowNs();
+            const uint64_t t0 = SocCostNowNs();
             for (uint32_t i = 0u; i < ROUNDS; ++i) {
                 __atomic_store_n(&fctx.futex_a, i + 1u, __ATOMIC_RELEASE);
                 (void)syscall(SYS_futex, &fctx.futex_a, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
@@ -3351,7 +3024,7 @@ static void ProbeOsIpc(void) {
                     (void)syscall(SYS_futex, &fctx.futex_b, FUTEX_WAIT_PRIVATE, i, NULL, NULL, 0);
                 }
             }
-            const uint64_t t1 = NowNs();
+            const uint64_t t1 = SocCostNowNs();
             pthread_join(th, NULL);
             futex_s[r] = (double)(t1 - t0) / (double)(ROUNDS * 2u);
         } else {
@@ -3365,14 +3038,14 @@ static void ProbeOsIpc(void) {
             PipeCtx pctx = { p1[0], p2[1], ROUNDS };
             if (pthread_create(&th, NULL, PipeWorker, &pctx) == 0) {
                 char byte = 'A';
-                const uint64_t t0 = NowNs();
+                const uint64_t t0 = SocCostNowNs();
                 for (uint32_t i = 0u; i < ROUNDS; ++i) {
                     if (write(p1[1], &byte, 1u) != 1 || read(p2[0], &byte, 1u) != 1) {
                         ok = false;
                         break;
                     }
                 }
-                const uint64_t t1 = NowNs();
+                const uint64_t t1 = SocCostNowNs();
                 pthread_join(th, NULL);
                 pipe_s[r] = (double)(t1 - t0) / (double)(ROUNDS * 2u);
             } else {
@@ -3400,7 +3073,7 @@ static void ProbeOsIpc(void) {
             (void)epoll_ctl(ep, EPOLL_CTL_ADD, e_rep, &ev);
             EpollCtx ectx = { e_req, e_rep, ROUNDS };
             if (pthread_create(&th, NULL, EpollWorker, &ectx) == 0) {
-                const uint64_t t0 = NowNs();
+                const uint64_t t0 = SocCostNowNs();
                 for (uint32_t i = 0u; i < ROUNDS; ++i) {
                     const uint64_t one = 1u;
                     uint64_t val = 0u;
@@ -3412,7 +3085,7 @@ static void ProbeOsIpc(void) {
                         break;
                     }
                 }
-                const uint64_t t1 = NowNs();
+                const uint64_t t1 = SocCostNowNs();
                 pthread_join(th, NULL);
                 epoll_s[r] = (double)(t1 - t0) / (double)(ROUNDS * 2u);
             } else {
@@ -3429,7 +3102,7 @@ static void ProbeOsIpc(void) {
 
         /* 4. mmap(64 KiB) + 16 demand page faults + munmap -> ns per 4 KiB page */
         enum { MMAP_REPS = 64u, MMAP_SZ = 65536u };
-        const uint64_t m0 = NowNs();
+        const uint64_t m0 = SocCostNowNs();
         for (uint32_t k = 0u; k < MMAP_REPS; ++k) {
             uint8_t *p = (uint8_t *)mmap(NULL, MMAP_SZ, PROT_READ | PROT_WRITE,
                                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -3442,150 +3115,95 @@ static void ProbeOsIpc(void) {
             }
             (void)munmap(p, MMAP_SZ);
         }
-        const uint64_t m1 = NowNs();
+        const uint64_t m1 = SocCostNowNs();
         mmap_s[r] = (double)(m1 - m0) / (double)(MMAP_REPS * 16u);
     }
 
-    const double m_futex = MedianN(futex_s, SOC_RUNS);
-    const double m_pipe = MedianN(pipe_s, SOC_RUNS);
-    const double m_epoll = MedianN(epoll_s, SOC_RUNS);
-    const double m_mmap = MedianN(mmap_s, SOC_RUNS);
+    /* xspe's host tables name the kernel's waits by the platform: android, unix */
+    const char *const api = g_soc.platform->api_platform;
+    char ipc_ids[2][64];
+    snprintf(ipc_ids[0], sizeof(ipc_ids[0]), "apicall:%s:kernel-wait:cpu", api);
+    snprintf(ipc_ids[1], sizeof(ipc_ids[1]), "apicall:%s:helper-handoff:cpu", api);
+    const double m_futex = SocCostMedianN(futex_s, SOC_RUNS);
+    const double m_pipe = SocCostMedianN(pipe_s, SOC_RUNS);
+    const double m_epoll = SocCostMedianN(epoll_s, SOC_RUNS);
+    const double m_mmap = SocCostMedianN(mmap_s, SOC_RUNS);
 
-    RecordMetric("platform", "ipc_futex_wake", "ns", 4u, futex_s, SOC_RUNS, m_futex, 0.0, false,
-                 0u, ok, "apicall:android:kernel-wait:cpu");
-    RecordMetric("platform", "ipc_pipe_pingpong", "ns", 1u, pipe_s, SOC_RUNS, m_pipe, 0.0, false,
-                 0u, ok, "apicall:android:helper-handoff:cpu");
-    RecordMetric("wait", "ipc_epoll_wake", "ns", 8u, epoll_s, SOC_RUNS, m_epoll, 0.0, false, 0u, ok,
+    SocCostRecordMetric("platform", "ipc_futex_wake", "ns", 4u, futex_s, SOC_RUNS, m_futex, 0.0, false,
+                 0u, ok, ipc_ids[0]);
+    SocCostRecordMetric("platform", "ipc_pipe_pingpong", "ns", 1u, pipe_s, SOC_RUNS, m_pipe, 0.0, false,
+                 0u, ok, ipc_ids[1]);
+    SocCostRecordMetric("wait", "ipc_epoll_wake", "ns", 8u, epoll_s, SOC_RUNS, m_epoll, 0.0, false, 0u, ok,
                  "apicall:wait-epoll:mux-wait:late");
-    RecordMetric("platform", "os_mmap_fault_4k", "ns", 4096u, mmap_s, SOC_RUNS, m_mmap, 0.0, false,
+    SocCostRecordMetric("platform", "os_mmap_fault_4k", "ns", 4096u, mmap_s, SOC_RUNS, m_mmap, 0.0, false,
                  0u, ok, NULL);
 
     if (ok) {
-        AddApiCall("android", "kernel-wait", "wait", RoundPosU64(m_futex),
-                   RoundPosU64(MaxN(futex_s, SOC_RUNS)));
-        AddApiCall("android", "helper-handoff", "sync", RoundPosU64(m_pipe),
-                   RoundPosU64(MaxN(pipe_s, SOC_RUNS)));
-        AddApiCall("wait-epoll", "mux-wait", "wait", RoundPosU64(m_epoll),
-                   RoundPosU64(MaxN(epoll_s, SOC_RUNS)));
-        AddApiCall("android", "mmap_fault_4k", "sync", RoundPosU64(m_mmap),
-                   RoundPosU64(MaxN(mmap_s, SOC_RUNS)));
+        SocCostAddApiCall(api, "kernel-wait", "wait", SocCostRoundPosU64(m_futex),
+                   SocCostRoundPosU64(SocCostMaxN(futex_s, SOC_RUNS)));
+        SocCostAddApiCall(api, "helper-handoff", "sync", SocCostRoundPosU64(m_pipe),
+                   SocCostRoundPosU64(SocCostMaxN(pipe_s, SOC_RUNS)));
+        SocCostAddApiCall("wait-epoll", "mux-wait", "wait", SocCostRoundPosU64(m_epoll),
+                   SocCostRoundPosU64(SocCostMaxN(epoll_s, SOC_RUNS)));
+        SocCostAddApiCall(api, "mmap_fault_4k", "sync", SocCostRoundPosU64(m_mmap),
+                   SocCostRoundPosU64(SocCostMaxN(mmap_s, SOC_RUNS)));
     }
 
     char detail[192];
     snprintf(detail, sizeof(detail),
              "futex=%.1f us, pipe=%.1f us, epoll=%.1f us, mmap_fault_4k=%.2f us/page",
              m_futex / 1000.0, m_pipe / 1000.0, m_epoll / 1000.0, m_mmap / 1000.0);
-    ReportCaseTimeFrom(SOC_SUITE, NAME, CHECK_EXACT, REPORT_FROM_SPEC, ok, detail, NsToUs(m_futex));
-}
-
-/* Dynamic AAudio query (never hard-linked, never plays audio) */
-typedef struct AAudioStreamBuilder AAudioStreamBuilder;
-typedef struct AAudioStream AAudioStream;
-
-static void ProbeDisplayAndAudio(void) {
-    static const char *const NAME = "display refresh rate & AAudio native burst parameters";
-    if (!ReportStart(SOC_SUITE, NAME)) {
-        return;
-    }
-
-    bool any = false;
-    double hz = (double)g_soc.display_refresh_hz;
-    if (hz > 1.0 && hz < 1000.0) {
-        double s[1] = { hz };
-        RecordMetric("window_display", "display_refresh_hz", "hz", 0u, s, 1u, hz, 0.0, false, 0u,
-                     true, NULL);
-        const double frame_ns = 1e9 / hz;
-        double fn[1] = { frame_ns };
-        RecordMetric("window_display", "display_vsync_period_ns", "ns", 0u, fn, 1u, frame_ns, 0.0,
-                     false, 0u, true, "hostisa:android-surface:source:vsync:latch");
-        AddProp("android-surface", ":refresh-hz", RoundPosU64(hz));
-        AddProp("android-surface", ":vsync-period-ns", RoundPosU64(frame_ns));
-        any = true;
-    }
-
-    int32_t sample_rate = 0, frames_per_burst = 0, buf_cap = 0, perf_mode = 0;
-    void *aalib = dlopen("libaaudio.so", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-    if (aalib != NULL) {
-        int32_t (*create_b)(AAudioStreamBuilder **) = NULL;
-        void (*set_dir)(AAudioStreamBuilder *, int32_t) = NULL;
-        void (*set_perf)(AAudioStreamBuilder *, int32_t) = NULL;
-        int32_t (*open_s)(AAudioStreamBuilder *, AAudioStream **) = NULL;
-        int32_t (*del_b)(AAudioStreamBuilder *) = NULL;
-        int32_t (*close_s)(AAudioStream *) = NULL;
-        int32_t (*get_sr)(AAudioStream *) = NULL;
-        int32_t (*get_fpb)(AAudioStream *) = NULL;
-        int32_t (*get_cap)(AAudioStream *) = NULL;
-        int32_t (*get_pm)(AAudioStream *) = NULL;
-
-        *(void **)&create_b = dlsym(aalib, "AAudio_createStreamBuilder");
-        *(void **)&set_dir = dlsym(aalib, "AAudioStreamBuilder_setDirection");
-        *(void **)&set_perf = dlsym(aalib, "AAudioStreamBuilder_setPerformanceMode");
-        *(void **)&open_s = dlsym(aalib, "AAudioStreamBuilder_openStream");
-        *(void **)&del_b = dlsym(aalib, "AAudioStreamBuilder_delete");
-        *(void **)&close_s = dlsym(aalib, "AAudioStream_close");
-        *(void **)&get_sr = dlsym(aalib, "AAudioStream_getSampleRate");
-        *(void **)&get_fpb = dlsym(aalib, "AAudioStream_getFramesPerBurst");
-        *(void **)&get_cap = dlsym(aalib, "AAudioStream_getBufferCapacityInFrames");
-        *(void **)&get_pm = dlsym(aalib, "AAudioStream_getPerformanceMode");
-
-        if (create_b != NULL && open_s != NULL && del_b != NULL && close_s != NULL) {
-            AAudioStreamBuilder *b = NULL;
-            if (create_b(&b) == 0 && b != NULL) {
-                if (set_dir != NULL) set_dir(b, 0);   /* OUTPUT */
-                if (set_perf != NULL) set_perf(b, 12); /* LOW_LATENCY */
-                AAudioStream *s = NULL;
-                if (open_s(b, &s) == 0 && s != NULL) {
-                    if (get_sr != NULL) sample_rate = get_sr(s);
-                    if (get_fpb != NULL) frames_per_burst = get_fpb(s);
-                    if (get_cap != NULL) buf_cap = get_cap(s);
-                    if (get_pm != NULL) perf_mode = get_pm(s);
-                    (void)close_s(s);
-                    if (sample_rate > 0 && frames_per_burst > 0) {
-                        const double burst_ns =
-                            ((double)frames_per_burst / (double)sample_rate) * 1e9;
-                        double bs[1] = { burst_ns };
-                        RecordMetric("audio", "audio_aaudio_burst_ns", "ns",
-                                     (uint32_t)frames_per_burst, bs, 1u, burst_ns, 0.0, false, 0u,
-                                     true, NULL);
-                        AddProp("android-audio", ":sample-rate-hz", (uint64_t)sample_rate);
-                        AddProp("android-audio", ":frames-per-burst", (uint64_t)frames_per_burst);
-                        AddProp("android-audio", ":burst-ns", RoundPosU64(burst_ns));
-                        any = true;
-                    }
-                }
-                (void)del_b(b);
-            }
-        }
-    }
-
-    ReportNote("soccost.display_audio: refresh_hz=%.2f; aaudio_sr=%d; aaudio_burst=%d; aaudio_cap=%d; perf_mode=%d",
-               hz, (int)sample_rate, (int)frames_per_burst, (int)buf_cap, (int)perf_mode);
-
-    if (!any) {
-        ReportSkip(SOC_SUITE, NAME, REPORT_REASON_UNAVAILABLE,
-                   "headless display and AAudio unavailable");
-        return;
-    }
-    char detail[192];
-    snprintf(detail, sizeof(detail), "display=%.2f Hz; AAudio sr=%d Hz, burst=%d frames (%.2f ms)",
-             hz, (int)sample_rate, (int)frames_per_burst,
-             sample_rate > 0 ? (double)frames_per_burst * 1000.0 / (double)sample_rate : 0.0);
-    ReportCaseTimeFrom(SOC_SUITE, NAME, CHECK_EXACT, REPORT_FROM_SPEC, true, detail, 0u);
+    ReportCaseTimeFrom(SOC_SUITE, NAME, CHECK_EXACT, REPORT_FROM_SPEC, ok, detail, SocCostNsToUs(m_futex));
 }
 
 /* ---- Direct zero-PII on-device export ---- */
 
-static void ExportFiles(void) {
-    /* Finalise hardware & driver metadata (hardware identifiers only, zero PII!) */
-    snprintf(g_soc.driver_label, sizeof(g_soc.driver_label), "%s%s%s%s",
-             g_soc.has_kgsl ? "kgsl" : "android",
-             g_soc.has_vulkan ? "+vulkan" : "",
-             g_soc.has_fastrpc ? "+fastrpc" : "",
-             g_soc.has_nnapi ? "+nnapi" : "");
+/* vkcost's fits.csv (xspe's tools/vkcost/fit.py writes it, costgen --vkcost reads it), in the run's
+ * folder under vkcost/: one row a term, A's param "A" */
+static bool WriteVkcostFits(const char *dir) {
+    char path[RUNNER_PATH_MAX + 32u];
+    const int n = snprintf(path, sizeof(path), "%s/vkcost", dir);
+    if (n <= 0 || (size_t)n >= sizeof(path) || (mkdir(path, 0777) != 0 && errno != EEXIST)) {
+        return false;
+    }
+    snprintf(path + n, sizeof(path) - (size_t)n, "/fits.csv");
+    FILE *f = fopen(path, "w");
+    if (f == NULL) {
+        return false;
+    }
+    fprintf(f, "metric,command,group,param,value_ns,stderr_ns,points,max_rel_resid\n");
+    for (uint32_t i = 0u; i < g_soc.profile.vkfit_count; ++i) {
+        const CostVkFit *fit = &g_soc.profile.vkfits[i];
+        for (uint32_t t = 0u; t < fit->term_count; ++t) {
+            const char *const cat = fit->terms[t].category;
+            fprintf(f, "%s,%s,\"%s\",%s,%.6g,%.3g,%u,%.3f\n", fit->gpu ? "gpu" : "cpu",
+                    fit->command, fit->group, strcmp(cat, "a") == 0 ? "A" : cat,
+                    fit->terms[t].value_ns, fit->terms[t].stderr_ns, (unsigned)fit->points,
+                    fit->resid);
+        }
+    }
+    const bool ok = !ferror(f);
+    return fclose(f) == 0 && ok;
+}
 
+static void ExportFiles(void) {
+    const SocCostPlatform *const pf = g_soc.platform;
+    /* Finalise hardware & driver metadata (hardware identifiers only, zero PII!) */
+    if (pf->driver_label != NULL) {
+        pf->driver_label(g_soc.driver_label, sizeof(g_soc.driver_label), g_soc.has_vulkan);
+    } else {
+        snprintf(g_soc.driver_label, sizeof(g_soc.driver_label), "%s%s", pf->slug_prefix,
+                 g_soc.has_vulkan ? "+vulkan" : "");
+    }
+
+    char unnamed[48];
+    snprintf(unnamed, sizeof(unnamed), "%s", "Android-SoC");
+    if (pf->target != COST_TARGET_ANDROID) {
+        snprintf(unnamed, sizeof(unnamed), "%s-machine", pf->slug_prefix);
+    }
     int at = snprintf(g_soc.hw_label, sizeof(g_soc.hw_label), "%s (%s",
-                      g_soc.soc_model[0] != '\0' ? g_soc.soc_model : "Android-SoC",
-                      g_soc.platform[0] != '\0' ? g_soc.platform : "generic");
+                      g_soc.soc_model[0] != '\0' ? g_soc.soc_model : unnamed,
+                      g_soc.platform_name[0] != '\0' ? g_soc.platform_name : "generic");
     for (uint32_t k = 0u; k < g_soc.cluster_count && at > 0 && (size_t)at < sizeof(g_soc.hw_label);
          ++k) {
         const CpuCluster *cl = &g_soc.clusters[k];
@@ -3601,29 +3219,40 @@ static void ExportFiles(void) {
     }
 
     if (g_soc.peak_ram_read_mbps > 0.0) {
-        AddRate("(:cpu :read :lpddr)", CostMbpsToFsPerByte(g_soc.peak_ram_read_mbps));
-        AddContend("soc-bus", "lpddr", RoundPosU64(g_soc.peak_ram_read_mbps), 850u);
+        MemoryRate("read", g_soc.peak_ram_read_mbps);
+        AddContend(pf->contend_model, pf->memory, SocCostRoundPosU64(g_soc.peak_ram_read_mbps),
+                   850u);
     }
     if (g_soc.peak_ram_write_mbps > 0.0) {
-        AddRate("(:cpu :write :lpddr)", CostMbpsToFsPerByte(g_soc.peak_ram_write_mbps));
+        MemoryRate("write", g_soc.peak_ram_write_mbps);
     }
     if (g_soc.peak_ram_copy_mbps > 0.0) {
-        AddRate("(:cpu :copy :lpddr)", CostMbpsToFsPerByte(g_soc.peak_ram_copy_mbps));
+        MemoryRate("copy", g_soc.peak_ram_copy_mbps);
     }
 
-    g_soc.profile.target = COST_TARGET_ANDROID;
+    g_soc.profile.target = pf->target;
     g_soc.profile.slug = g_soc.slug;
     g_soc.profile.hardware_model = g_soc.hw_label;
     g_soc.profile.driver = g_soc.driver_label;
     g_soc.profile.amberlith_version = AMBERLITH_VERSION;
     g_soc.profile.timebase_hz = g_soc.cntfrq_hz;
     g_soc.profile.cpu_cores = g_soc.online_cpus;
+    g_soc.profile.cpu_model = pf->cpu_model;
+    g_soc.profile.cpu_model_from = pf->cpu_model_from;
+    if (g_soc.has_vulkan) {
+        g_soc.profile.gpu_vendor_id = g_soc.gpu_vendor_id;
+        g_soc.profile.gpu_device_id = g_soc.gpu_device_id;
+        g_soc.profile.gpu_name = g_soc.gpu_name;
+    }
 
     /* Emit portable hardware.profile note so offline xspe-cost-export.py reproduces the same metadata */
-    ReportNote("hardware.profile: target=android; slug=%s; model=%s; driver=%s; timebase_hz=%" PRIu64
+    ReportNote("hardware.profile: target=%s; slug=%s; model=%s; driver=%s; timebase_hz=%" PRIu64
                "; cpu_cores=%u",
-               g_soc.slug, g_soc.hw_label, g_soc.driver_label, g_soc.cntfrq_hz,
+               pf->slug_prefix, g_soc.slug, g_soc.hw_label, g_soc.driver_label, g_soc.cntfrq_hz,
                (unsigned)g_soc.online_cpus);
+    if (pf->cpu_model_from != NULL) {
+        ReportNote("hardware.cpu_model: %s (%s)", pf->cpu_model, pf->cpu_model_from);
+    }
 
     if (g_soc.run_dir[0] == '\0' || g_soc.profile.metric_count == 0u) {
         return;
@@ -3638,17 +3267,24 @@ static void ExportFiles(void) {
         jn > 0 && (size_t)jn < sizeof(json_path) && CostExportWriteJson(json_path, &g_soc.profile);
     const bool l_ok =
         ln > 0 && (size_t)ln < sizeof(lisp_path) && CostExportWriteLisp(lisp_path, &g_soc.profile);
+    const bool f_ok = g_soc.profile.vkfit_count == 0u || WriteVkcostFits(g_soc.run_dir);
 
     ReportNote("soccost: exported drop-in calibration files in run folder "
-               "(cost_profile.json=%s, xspe-cost-%s.lisp=%s, metrics=%u, props=%u, rates=%u, "
-               "apicalls=%u, contends=%u)",
+               "(cost_profile.json=%s, xspe-cost-%s.lisp=%s, vkcost/fits.csv=%s, metrics=%u, "
+               "props=%u, rates=%u, apicalls=%u, contends=%u, vkfits=%u)",
                j_ok ? "ok" : "failed", g_soc.slug, l_ok ? "ok" : "failed",
+               g_soc.profile.vkfit_count == 0u ? "none" : (f_ok ? "ok" : "failed"),
                (unsigned)g_soc.profile.metric_count, (unsigned)g_soc.profile.prop_count,
                (unsigned)g_soc.profile.rate_count, (unsigned)g_soc.profile.apicall_count,
-               (unsigned)g_soc.profile.contend_count);
+               (unsigned)g_soc.profile.contend_count, (unsigned)g_soc.profile.vkfit_count);
 }
 
-void RunAndroidSocCost(void) {
+void SocCostRun(const SocCostPlatform *platform, const char *run_dir) {
+    memset(&g_soc, 0, sizeof(g_soc));
+    g_soc.platform = platform;
+    if (run_dir != NULL) {
+        snprintf(g_soc.run_dir, sizeof(g_soc.run_dir), "%s", run_dir);
+    }
     DiscoverTopology();
     ProbeTimerOverhead();
     for (uint32_t k = 0u; k < g_soc.cluster_count; ++k) {
@@ -3657,12 +3293,17 @@ void RunAndroidSocCost(void) {
     }
     ClearCorePin();
     ProbeCrossCoreBounce();
-    ProbeGpuKgslDirect();
+    if (platform->before_vulkan != NULL) {
+        platform->before_vulkan();
+    }
     ProbeGpuVulkan();
-    ProbeDspFastrpc();
-    ProbeNpuNnapi();
+    if (platform->after_vulkan != NULL) {
+        platform->after_vulkan();
+    }
     ProbeStorage();
     ProbeOsIpc();
-    ProbeDisplayAndAudio();
+    if (platform->last != NULL) {
+        platform->last();
+    }
     ExportFiles();
 }
