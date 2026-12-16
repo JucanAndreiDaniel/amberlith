@@ -44,8 +44,16 @@ def exefs(files, folder=True):
 OUNCE = exefs({"exefs/main": MODULE, "exefs/main.npdm": DESCRIPTOR})
 MOD = exefs({"exefs/subsdk9": MODULE, "exefs/main.npdm": DESCRIPTOR})
 # the Vita's program, a SELF, and its title's details, an SFO, as vita.mk packs them
+PNG_DATA = b"\x89PNG\r\n\x1a\n" + b"a picture"
 VPK = exefs(
-    {"sce_sys/param.sfo": b"\x00PSF" + b"\0" * 12 + b"the title", "eboot.bin": b"SCE\x00" + b"\0" * 12 + b"a SELF"},
+    {
+        "sce_sys/param.sfo": b"\x00PSF" + b"\0" * 12 + b"the title",
+        "eboot.bin": b"SCE\x00" + b"\0" * 12 + b"a SELF",
+        "sce_sys/icon0.png": PNG_DATA,
+        "sce_sys/livearea/contents/bg.png": PNG_DATA,
+        "sce_sys/livearea/contents/startup.png": PNG_DATA,
+        "sce_sys/livearea/contents/template.xml": b'<?xml version="1.0" encoding="utf-8"?>\n<livearea/>',
+    },
     folder=False,
 )
 # a 3DSX as 3dsxtool writes it: its header's magic, then the program
@@ -557,10 +565,22 @@ class Publish(unittest.TestCase):
             (b"<html>Not Found</html>", f"amberlith-{self.stem}.vpk of run 41 is no VPK: no PK\\x03\\x04 at byte 0"),
             (
                 exefs({"eboot.bin": b"SCE\x00 a SELF"}, folder=False),
-                f"amberlith-{self.stem}.vpk of run 41 holds eboot.bin, not the VPK's eboot.bin, sce_sys/param.sfo",
+                f"amberlith-{self.stem}.vpk of run 41 holds eboot.bin, not the VPK's eboot.bin, sce_sys/icon0.png, "
+                "sce_sys/livearea/contents/bg.png, sce_sys/livearea/contents/startup.png, "
+                "sce_sys/livearea/contents/template.xml, sce_sys/param.sfo",
             ),
             (
-                exefs({"eboot.bin": b"\x7fELF an ELF", "sce_sys/param.sfo": b"\x00PSF"}, folder=False),
+                exefs(
+                    {
+                        "eboot.bin": b"\x7fELF an ELF",
+                        "sce_sys/param.sfo": b"\x00PSF",
+                        "sce_sys/icon0.png": PNG_DATA,
+                        "sce_sys/livearea/contents/bg.png": PNG_DATA,
+                        "sce_sys/livearea/contents/startup.png": PNG_DATA,
+                        "sce_sys/livearea/contents/template.xml": b"<?xml?>",
+                    },
+                    folder=False,
+                ),
                 f'eboot.bin in amberlith-{self.stem}.vpk of run 41 starts with "\\x7fELF", not the SCE\\x00 a VPK\'s '
                 "eboot.bin starts with",
             ),
