@@ -83,8 +83,31 @@ def validate_manifest(data):
     return data
 
 
+# A Lisp file a files.cmake names, or a files.cmake it includes, both from its own folder
+CMAKE_LISP_TOKEN = re.compile(
+    r"\$\{CMAKE_CURRENT_LIST_DIR\}/([A-Za-z0-9_./-]+\.lisp)"
+    r"|include\s*\(\s*\$\{CMAKE_CURRENT_LIST_DIR\}/([A-Za-z0-9_./-]+files\.cmake)\s*\)"
+)
+
+
+def cmake_lisp_files(text, base):
+    """The .lisp files TEXT (a files.cmake's, in folder BASE) names, in order, each files.cmake it includes giving
+    its own in their place, as CMake appends them to XSPE_LISP"""
+    out = []
+    for m in CMAKE_LISP_TOKEN.finditer(text):
+        if m.group(1):
+            out.append(os.path.join(base, m.group(1)))
+        else:
+            included = os.path.join(base, m.group(2))
+            with open(included, encoding="utf-8") as f:
+                out.extend(cmake_lisp_files(f.read(), os.path.dirname(included)))
+    return out
+
+
 def collect_xspe_inputs(xspe_src):
-    """Collects xspe core + ISA cost + hostisa peripheral files without requiring a CMake test driver."""
+    """Collects xspe core + ISA cost + hostisa peripheral files without requiring a CMake test driver. XSPE_CORE is
+    src/files.cmake's XSPE_LISP up to set(XSPE_CORE ...), the files.cmake it includes on the way (core/gfx,
+    core/audio) read in their place; an extra the tree lacks is said on standard error, not skipped silently."""
     files_cmake = os.path.join(xspe_src, "src", "files.cmake")
     if not os.path.isfile(files_cmake):
         raise FileNotFoundError(f"not an xspe source tree (missing {files_cmake})")
@@ -92,16 +115,18 @@ def collect_xspe_inputs(xspe_src):
     core_files = []
     with open(files_cmake, encoding="utf-8") as f:
         text = f.read()
-    m = re.search(r"set\s*\(\s*XSPE_LISP\b(.*?)\)\s*\n\s*set\s*\(\s*XSPE_CORE\b", text, re.S)
+    m = re.search(r"set\s*\(\s*XSPE_LISP\b(.*?)\n\s*set\s*\(\s*XSPE_CORE\b", text, re.S)
     if not m:
         raise ValueError("could not find XSPE_LISP -> XSPE_CORE block in src/files.cmake")
-    for tok in re.findall(r"core/[A-Za-z0-9_./-]+\.lisp", m.group(1)):
-        p = os.path.join(xspe_src, "src", tok)
-        if os.path.isfile(p) and p not in core_files:
+    for p in cmake_lisp_files(m.group(1), os.path.dirname(files_cmake)):
+        if not os.path.isfile(p):
+            raise FileNotFoundError(f"src/files.cmake names {p}, which the tree lacks")
+        if p not in core_files:
             core_files.append(p)
 
+    missing = []
     for extra in (
-        "src/core/bufplan.lisp",
+        "src/core/gfx/bufplan.lisp",
         "src/core/contend.lisp",
         "src/isa/x86/package.lisp",
         "src/isa/x86/cost/znver4.lisp",
@@ -132,8 +157,13 @@ def collect_xspe_inputs(xspe_src):
         "src/isel/hostisa.lisp",
     ):
         p = os.path.join(xspe_src, extra)
-        if os.path.isfile(p) and p not in core_files:
+        if not os.path.isfile(p):
+            missing.append(extra)
+        elif p not in core_files:
             core_files.append(p)
+    if missing:
+        print(f"sync-xspe-cost-manifest: the xspe tree lacks {', '.join(missing)}; their registries are not read",
+              file=sys.stderr)
 
     for sub in ("media", "wait", "input", "window", "platform", "gpu"):
         for p in sorted(glob.glob(os.path.join(xspe_src, "src", "hostisa", sub, "*.lisp"))):
