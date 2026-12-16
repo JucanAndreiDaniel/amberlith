@@ -26,7 +26,7 @@ amberlith-ounce-<stem>.zip (the probe as a Switch 2 program) and amberlith-mod-<
 game), <stem> the commit's VERSION and
 its first 7 digits (0.18.0-0123abc), which the workflow downloads into DIR between the two. A nightly holds them under those names, a version's release as amberlith-0.18.0.nro
 and so on, each with its .sha256 beside it, which sha256sum -c reads. A zip holds its ExeFS folder, exefs/, with
-exactly the files that program's loader reads, the VPK the Vita's program and its param.sfo; the 3DSX starts with its
+exactly the files that program's loader reads, the VPK the Vita's program, its param.sfo, its bubble icon and its LiveArea (two pictures and the layout); the 3DSX starts with its
 header, the NDS's and the GBA ROM's headers name Amberlith, the PS3's SELF and package start with theirs, the PS2's
 ELF with an ELF's, the PS1's EXE with "PS-X EXE", the GameCube's DOL with its first section's offset, 0x100, the
 PS4's eboot with a PS4 SELF's magic, and the Linux program with a 64-bit little-endian ELF's; each disc image of 2048-byte sectors has "CD001" in sector 16,
@@ -83,6 +83,8 @@ MAGIC, AT = b"NRO0", 16
 ZIP = b"PK\x03\x04"
 NSO, NPDM = b"NSO0", b"META"
 SELF, SFO = b"SCE\x00", b"\x00PSF"
+# the Vita's bubble and LiveArea pictures (PNG) and the LiveArea's layout (XML), as vita.mk packs them
+PNG, XML = b"\x89PNG\r\n\x1a\n", b"<?xml"
 THREEDSX = b"3DSX"
 NDS_TITLE = GBA_TITLE = b"AMBERLITH"
 GBA_TITLE_AT = 0xA0
@@ -101,7 +103,14 @@ CUE, SYNC = b'FILE "amberlith.bin" BINARY', b"\x00" + b"\xff" * 10 + b"\x00"
 FILES = (
     ("nro", "NRO", "NRO", MAGIC, AT, None),
     ("apk", "APK", "APK", ZIP, 0, None),
-    ("vpk", "VPK", "VPK", ZIP, 0, {"eboot.bin": SELF, "sce_sys/param.sfo": SFO}),
+    ("vpk", "VPK", "VPK", ZIP, 0, {
+        "eboot.bin": SELF,
+        "sce_sys/param.sfo": SFO,
+        "sce_sys/icon0.png": PNG,
+        "sce_sys/livearea/contents/bg.png": PNG,
+        "sce_sys/livearea/contents/startup.png": PNG,
+        "sce_sys/livearea/contents/template.xml": XML,
+    }),
     ("3dsx", "3DSX", "3DS", THREEDSX, 0, None),
     ("nds", "NDS", "DS", NDS_TITLE, 0, None),
     ("gba", "GBA ROM", "GBA", GBA_TITLE, GBA_TITLE_AT, None),
